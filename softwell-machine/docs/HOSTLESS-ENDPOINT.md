@@ -1,7 +1,15 @@
 # Softwell hostless endpoint: the phone joins the mesh
 
-**Status:** design only, 2026-11-23. No implementation. This document
-designs the endpoint; it does not build it. It touches no code.
+**Status:** design + steps 1–4 built, 2026-11-23. Steps 1–3 were built
+before this document was updated (bind + auth, rendezvous Worker +
+D1, donor-side WebRTC); step 4 (phone light client) is built as of
+2026-11-29: `src/transport/phone-client.ts`,
+`scripts/phone-client.ts`, `test/phone-client.test.ts` (11/11 pass),
+and the two-process live proof streams 8 tokens from demo-100m over
+the data channel, byte-identical to HTTP (Rule 1). What step 4 did
+*not* prove: a real phone — the client runs on Node + werift, and
+werift ↔ iOS Safari data-channel interop is still claimed, not
+proven (§8). Steps 5–7 are not built.
 
 **The question it answers.** The user asked why his computer is needed
 at all if softwell is a virtual machine, and said it should be usable
@@ -318,6 +326,64 @@ only donor heartbeats consume the scarce writes.
   so. There is no path in this design where the phone waits
   indefinitely or pretends to be connected.
 
+### 2.6 Re-keying the rendezvous to the real owner key
+
+The deployed Worker is still keyed to a throwaway test owner
+public key (base64
+`gDPQvUh7lX3iVQEMuEHTPlo8cN1cWaG5HppDA+Lp4iQ=`; its private key
+was never written anywhere and died with the deploy-test process
+— see `rendezvous/README.md`). Until it is re-keyed, nobody can
+add to the allowlist, by design, and no real donor can be
+approved. Re-keying is a deliberate, owner-only act — it touches
+a live service and needs the user's real key, so no builder does
+it unprompted. The procedure, in order:
+
+1. **Generate the real owner keypair on the phone.** The private
+   key is generated on the phone and lives in the phone keychain,
+   biometric-gated (§4.3), and nowhere else. For a local run the
+   same generation is `node scripts/phone-client.ts --keygen`,
+   which prints the public key (base64) and the private key as a
+   JWK and writes nothing to disk — the printed JWK must be
+   copied into the keychain and the terminal cleared. The public
+   key is not a secret; the private JWK is, like a password.
+2. **Set the Worker's owner key.** Update the `OWNER_PUBKEY` var
+   on the deployed Worker `softwell-rendezvous` to the real owner
+   public key (base64 of the raw 32-byte key) and redeploy the
+   Worker from `rendezvous/` (the deploy path used in step 2:
+   esbuild bundle upload through the Cloudflare API, D1 binding
+   unchanged — see `rendezvous/README.md`). Verify with
+   `GET /healthz` (200) and a bad-owner-signature
+   `POST /allowlist` (401 against the old test key, which must
+   now fail).
+3. **Approve each donor key under the real owner key.** For every
+   donor, the owner signs its public key:
+   `node scripts/phone-client.ts --approve <donor-pubkey-base64>
+   --private-key-jwk '<jwk-json>'` prints the allowlist entry
+   (`{ pubkey, signature }` over
+   `softwell-allowlist:v1:<pubkey>`); POST it to
+   `https://softwell-rendezvous.softwell.workers.dev/allowlist`.
+   Expect 200. The donor then announces with
+   `PUT /donors` and appears in `GET /donors`.
+4. **Re-key the donors.** Every donor's `--owner-pubkey` (or
+   `SOFTWELL_OWNER_PUBKEY`) must be the same real owner public
+   key, or its Step 1 auth gate rejects the phone's envelopes
+   with 401. There is no grace period across the re-key: the
+   rendezvous and the donors switch to the real key together,
+   and the throwaway test key stops working everywhere at once.
+   Old sessions end; the phone resumes by transcript (Theorem
+   H4, step 6) if any were in flight.
+5. **Verify end to end.** From the phone client
+   (`scripts/phone-client.ts --rendezvous
+   https://softwell-rendezvous.softwell.workers.dev --owner-pubkey
+   <real-owner-pubkey-base64> --list-only`) the donor list shows
+   the approved donors as verified, and a generation over the
+   channel streams tokens (step 4's proof, with the real key).
+
+Key rotation after the first real key (§4.3) is the same
+procedure with a new keypair plus the 24-hour grace period for
+the old key; the first re-key has no grace period because the
+throwaway key was never real.
+
 ---
 
 ## 3. Connection — the phone as WebRTC light client
@@ -354,10 +420,19 @@ which is the point — WebRTC is an interop standard, not a product:
 
 Signaling — the exchange of offers, answers, and ICE candidates —
 goes through the rendezvous Worker over HTTPS (`POST
-/rendezvous/signal`, JSON blobs). The Worker is a dumb relay for
-these blobs: it verifies that the sender's message is signed by
-an allowlisted key (§4), stores the blob for the intended
-recipient for 60 s, and returns it on fetch. It cannot read the
+/rendezvous/signal`, JSON blobs). **Status 2026-11-29: this route
+is not built.** The Worker exposes only `/healthz`, `/donors`,
+and `/allowlist` (`rendezvous/src/index.ts`); step 4's client
+takes a pluggable `SignalTransport` and ships
+`directSignalTransport`, which talks to a donor's own signaling
+endpoint (`scripts/webrtc-donor.ts`: `POST /signal/offer`) — the
+local-verification and same-LAN path. A rendezvous signal
+transport is a follow-up once the Worker route exists; until
+then the phone cannot signal through the rendezvous, only
+discover through it. The Worker is a dumb relay for these blobs:
+it verifies that the sender's message is signed by an allowlisted
+key (§4), stores the blob for the intended recipient for 60 s,
+and returns it on fetch. It cannot read the
 signaling content in any way that matters — SDP and ICE
 candidates are public network facts — and it never sees media,
 because media never exists: there is no audio or video, only the
@@ -791,10 +866,26 @@ over the channel and stream tokens from the demo model.
 *Proves:* the donor stack works and Rule 1 holds (same API,
 different transport). *Does not:* cross a NAT.
 
-**Step 4 — Phone light client.** iOS Safari opens a data
-channel to a donor on the same LAN, sends a signed request,
-streams tokens. *Proves:* the phone path works end to end
-with the real client. *Does not:* cross the internet.
+**Step 4 — Phone light client.** DONE 2026-11-29
+(`src/transport/phone-client.ts`, `scripts/phone-client.ts`,
+`test/phone-client.test.ts`, 11/11 pass): the client generates
+and uses the owner's Ed25519 keypair (keygen + JWK export/import,
+donor approval signing), fetches the rendezvous donor list and
+verifies every record and allowlist entry locally, ranks
+(allowlisted, `hotResident`, lowest load), opens a werift data
+channel via a pluggable signaling transport (direct donor
+signaling for local verification; rendezvous-mediated signaling
+is unbuilt — see §8), and streams signed generations. The
+two-process live proof ran 2026-11-29 against a live donor
+(`scripts/webrtc-donor.ts` + demo-100m): donor signaling ready
+in 77,633 ms (serve boot under host load), data channel open in
+10,651 ms, 8 tokens in 5,295 ms (TTFT 3,474 ms, 1.51 tok/s),
+token texts `"CCCCCCCC"` byte-identical to the same request over
+HTTP (Rule 1 PASS). *Proves:* the phone-side protocol works end
+to end with the real client code. *Does not:* run on a real
+phone (the client ran on Node + werift; iOS Safari interop is
+still unproven), cross a NAT, or use the rendezvous for
+signaling.
 
 **Step 5 — Relay.** A donor offers TURN (§3.3); force the
 relay-only path (`iceTransportPolicy: 'relay'`) and measure
@@ -845,7 +936,21 @@ extension of this one.
   the project, not proven here.** Werift lists Safari among its
   tested interop targets, but this stack, this signaling path,
   and the data-channel-only (no media) shape are unproven until
-  step 4 runs them.
+  step 4 runs them. Step 4 (2026-11-29) proved the protocol with
+  the real client code on Node + werift against a live donor —
+  the donor side is exercised end to end — but the browser side
+  is still unproven: no Safari client has opened this channel.
+- **Rendezvous-mediated signaling is unbuilt.** The design's
+  `POST /rendezvous/signal` route does not exist in the Worker
+  (§3.1); step 4 signals directly to the donor. Until the route
+  exists, discovery goes through the rendezvous but signaling
+  does not — a phone that only knows a donor from the list has
+  no signaling address for it (the donor record carries ICE
+  candidates, not a signaling URL).
+- **The rendezvous is still keyed to the throwaway test owner
+  key** (§2.6). No real donor can be approved until it is
+  re-keyed to the user's real owner key, by the procedure in
+  §2.6. Nothing in step 4 re-keyed it.
 - **The free tier caps the mesh at a few dozen donors**
   (Corollary H1.1: 34 at 30 s heartbeats). The design accepts
   this; a larger mesh needs longer heartbeats or a second

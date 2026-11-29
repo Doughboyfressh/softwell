@@ -17,6 +17,7 @@
  */
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { WeightLoader } from "../contracts.ts";
 import { openWeightLoader } from "../model/loader.ts";
 import { loadTokenizer } from "../model/tokenizer.ts";
 import {
@@ -24,6 +25,7 @@ import {
   generateWithDspark,
   type Deepseek41AttentionWeights,
   type Deepseek41DsparkWeights,
+  type Deepseek41EngramTable,
   type Deepseek41ExpertWeights,
   type Deepseek41LayerWeights,
   type Deepseek41ModelWeights,
@@ -55,7 +57,7 @@ function splitFusedExperts(
 }
 
 async function loadLayer(
-  loader: ReturnType<typeof openWeightLoader>,
+  loader: WeightLoader,
   layerId: number,
 ): Promise<Deepseek41LayerWeights> {
   const cfg = DEEPSEEK41_DEMO_CONFIG;
@@ -119,13 +121,18 @@ async function loadLayer(
   return layer;
 }
 
-/** Load the demo model directory into engine weights. */
-export async function loadDeepseek41DemoModel(
-  dir: string,
-): Promise<{ model: Deepseek41Model; tokenizer: ReturnType<typeof loadTokenizer> }> {
+/**
+ * Load the demo model weights through any WeightLoader (disk
+ * SafetensorsWeightLoader, or a VramWeightLoader over staged vRAM —
+ * the serving factory uses the latter so activation never reads the
+ * model directory). The tokenizer is the caller's job: the disk
+ * convenience below loads it from the directory, the serving factory
+ * takes it from the registry's staged vSSD copy.
+ */
+export async function loadDeepseek41DemoWeights(
+  loader: WeightLoader,
+): Promise<Deepseek41Model> {
   const cfg = DEEPSEEK41_DEMO_CONFIG;
-  const loader = openWeightLoader(dir, "deepseek41-demo");
-  const tokenizer = loadTokenizer(dir);
   const encoderLayers: Deepseek41LayerWeights[] = [];
   for (let l = 0; l < cfg.numEncoderLayers; l++) encoderLayers.push(await loadLayer(loader, l));
   const decoderLayers: Deepseek41LayerWeights[] = [];
@@ -144,24 +151,33 @@ export async function loadDeepseek41DemoModel(
     markovHead: await loader.loadTensor(`${dp}.dspark.markov_head.weight`),
     confidenceProj: await loader.loadTensor(`${dp}.dspark.confidence_proj.weight`),
   };
+  const engramTables = new Map<number, Deepseek41EngramTable>();
+  for (const layerId of cfg.engramLayerIds) {
+    engramTables.set(layerId, {
+      weight: await loader.loadTensor(`model.engram_tables.${layerId}.weight`),
+      scale: await loader.loadTensor(`model.engram_tables.${layerId}.weight_scale_inv`),
+    });
+  }
   const weights: Deepseek41ModelWeights = {
     embed: await loader.loadTensor("model.embed_tokens.weight"),
     lmHead: await loader.loadTensor("lm_head.weight"),
     finalNorm: await loader.loadTensor("model.norm.weight"),
     encoderLayers,
     decoderLayers,
-    engramTables: new Map([
-      [
-        1,
-        {
-          weight: await loader.loadTensor("model.engram_tables.1.weight"),
-          scale: await loader.loadTensor("model.engram_tables.1.weight_scale_inv"),
-        },
-      ],
-    ]),
+    engramTables,
     dspark: [dspark],
   };
-  return { model: new Deepseek41Model(cfg, weights), tokenizer };
+  return new Deepseek41Model(cfg, weights);
+}
+
+/** Load the demo model directory into engine weights. */
+export async function loadDeepseek41DemoModel(
+  dir: string,
+): Promise<{ model: Deepseek41Model; tokenizer: ReturnType<typeof loadTokenizer> }> {
+  const loader = openWeightLoader(dir, "deepseek41-demo");
+  const tokenizer = loadTokenizer(dir);
+  const model = await loadDeepseek41DemoWeights(loader);
+  return { model, tokenizer };
 }
 
 async function main(): Promise<void> {

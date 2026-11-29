@@ -3,13 +3,16 @@
 **Status:** design, 2026-11-23. Theorems V1–V11 are stated and proved
 to the same bar as `docs/RESEARCH.md` (statement, assumptions
 labelled, proof, measured check where one exists) and
-`docs/DEEPSEEK-V41.md` (D1–D6). **Nothing in this document is
-measured yet** — the reuse protocol that would measure the router's
-skew (§0.7b of DEEPSEEK-V41.md) has not run, no expert-choice trace
-exists, and every number below is either arithmetic from D1, a
-labelled projection, or a labelled conjecture. **Nothing else is
-built here** — this document is the deliverable; no source file is
-touched.
+`docs/DEEPSEEK-V41.md` (D1–D6). **Most of this document is
+unmeasured** — the reuse protocol that would measure the router's
+skew (§0.7b of DEEPSEEK-V41.md) has not run on real weights, no
+real expert-choice trace exists, and every number below is either
+arithmetic from D1, a labelled projection, or a labelled conjecture —
+**except the rank-1 mechanism (V4+V7)**, whose demo-model
+measurement now exists: first in the CED trace bench
+(`scripts/bench-expert-cache.ts`, 2026-11-23), then in the served
+path (Program C, §15, 2026-11-29). **Nothing else is built here** —
+this document is the deliverable; no source file is touched.
 
 **Scope.** The virtual-bandwidth program for DeepSeek-V4.1
 (OBLITERATUS/DeepSeek-V4.1-Flash-1017-obliterated, decoder-only
@@ -891,7 +894,7 @@ by up to 4× or under-provision it by the same factor.
 | V1 effective bandwidth $B_{\mathrm{eff}} = B_1/f$ | **Proven** by counting from the definition of $f$ |
 | V2 two-level ceiling; $f \to 0$ saturates at $B_0$ | **Proven** (P2's argument at Level 0 + V1); crossover $f^* = B_1/B_0$ **unmeasured** ($B_0$ unknown) |
 | V3 router-ahead: latency, not $f$; prediction-free version impossible | **Proven** by the router data dependency; Engram exception **proven** from D3 |
-| V4 set-difference fetching; $f(C) = 0.5046(1-h(C))$ | **Proven** conditional on $h(C)$; $h(C)$ itself **unmeasured** (reuse protocol defined, no run) |
+| V4 set-difference fetching; $f(C) = 0.5046(1-h(C))$ | **Proven** conditional on $h(C)$; $h(C)$ **measured on the demo model only** (CED trace bench + served path, §15) and **unmeasured on real weights/traffic** (reuse protocol defined, no real run) |
 | V4.1 uniform worst case $h(C) = C/384$ | **Proven** arithmetic |
 | V4.2 skew bound $h(C) \le \kappa(C)$ (i.i.d. case) | **Proven** for i.i.d.; $\kappa(C)$ **unmeasured** |
 | V5 no inter-token weight delta | **Proven** (weights are constants) |
@@ -966,3 +969,105 @@ by up to 4× or under-provision it by the same factor.
   worker-local decoded-float32 cache, `bytesFetched` counters.
 - `src/scheduler/batch.ts` — continuous batching (V9's
   prerequisite, already in the scheduler).
+
+---
+
+## 15. Program C: the rank-1 mechanism in the serving fetch path (measured 2026-11-29)
+
+The set-difference LRU expert cache (V4+V7) is now integrated into
+the DeepSeek serving weight-fetch path — not just the CED trace
+mirror — and measured through the scheduler that the API steps.
+
+**What was built.** The engine's MoE step has a fetch seam:
+`Deepseek41Model.expertCache` (optional; unset = the plain path,
+byte-for-byte unchanged) is consulted by `forwardBlockRow` in all
+four model methods (CED prefill/decode, stack prefill/decode) and
+by the DSpark draft stage (layer id = numBackboneLayers), so the
+served §7 schedule's per-token expert reads — backbone, DSpark
+verify feeds, and the draft block's own MoE — all go through one
+cache. `Deepseek41Scheduler` takes `expertCacheCapacity` (per
+layer, in experts; 0 = attached but holds nothing, the C=0
+accounting baseline; a per-layer function is the V7 water-filling
+allocation; undefined = no cache, the pre-Program-C behaviour) and
+exposes the accounting via `expertCacheStats()`; the factory takes
+the same option and passes it to every context it builds. The
+cache is visible on the scheduler, never a hidden global. The
+miss byte size comes from the loaded weights
+(`expertBytesForModel`: gate+up+down, FP32 in the demo =
+196,608 B/expert).
+
+**Measured** (scripts/bench-expert-cache-serve.ts, JSON in
+`expert-cache-serve-bench-2026-11-29.json`; prompt "The capital of
+France is Paris.", 32 prompt ids, 64 decode tokens, §7 stack
+schedule + DSpark via `Deepseek41Scheduler`; byte counts
+bit-identical across two runs — deterministic routing on random
+weights; tok/s median of 3 reps per capacity):
+
+| Capacity (per layer) | Decode bytes/token | Total bytes/token (prefill+decode) | f vs one backbone decode step (5,766,464 B) | tok/s (median) |
+|---|---|---|---|---|
+| 0 | 1,953,792 | 2,740,224 | 0.3388 | 243.50 |
+| 1 | 1,803,264 | 2,534,400 | 0.3127 | 244.52 |
+| 2 | 1,139,712 | 1,717,248 | 0.1976 | 245.67 |
+| 4 | 549,888 | 841,728 | 0.0954 | 242.70 |
+| 8 (full) | 24,576 | 122,880 | 0.0043 | 243.30 |
+
+Token identity held at every capacity (same 64 tokens as the plain
+`generateStack` reference). Decode fetch falls 79.5× from C=0 to
+C=8 (1,953,792 → 24,576 B/token); total fetch falls 22.3×
+(2,740,224 → 122,880). At C=8 the run fetches 40 experts in total
+— the 32 backbone experts once each in prefill, the 8 DSpark-stage
+experts once each on the first draft — then 852 hits, 0 evictions,
+40 experts resident. **tok/s shows no cache effect** (240–246
+across capacities in run 1; 194–246 in run 2 — the spread is shared-
+host noise): the host is compute-bound (V2), so the win is bytes
+moved, exactly as the CED bench found; speed follows only on a
+bandwidth-bound fabric. Say so plainly when quoting this.
+
+**Why the served C=0 baseline is higher than the CED bench's.**
+The CED bench's decode baseline was 786,432 B/token (2 decoder
+layers × 2 experts). The served path runs all 4 backbone layers
+per token AND DSpark verify feeds (full backbone steps on
+already-emitted tokens) plus the draft block's own MoE — so its
+C=0 decode fetch is 1,953,792 B/token, and its f vs one backbone
+step is 0.3388 rather than the routed share 0.2728: the extra
+0.066 is the verify+draft overhead per token. The cache serves
+all three read kinds, which is why the served C=8 decode number
+(24,576 B/token) ends up equal to the CED bench's — at full
+capacity the only decode misses left are the draft stage's 8
+experts, fetched once each across 64 tokens.
+
+**Where the bytes are measured (read before quoting).** At the
+ExpertCache seam inside the engine's MoE step, driven by the
+scheduler — the same seam the API steps; the HTTP transport adds
+no fetch of its own, and the API-level test
+(`test/expert-cache-serve.test.ts`) proves the same tokens come
+back through the live API with the cache on, with hits visible on
+the active scheduler. The counted bytes are FP32 expert bytes
+that WOULD cross the slow boundary in a distributed deployment:
+on this host the weights sit in RAM after the one-time activation
+load, so no bytes cross a real link during generation, and the
+loader's `bytesFetched` counts only that one-time load. The demo
+model has random weights and only 8 experts per layer, so h(C)
+here is a mechanism measurement, not a real-model prediction.
+
+**Caveat that must travel with the C=8 number.** The 32-token
+prefill warms ALL 8 experts of every backbone layer, so at C=8
+decode backbone reads never miss — the 24,576 B/token is purely
+the draft stage's cold experts. On the real model (384 experts
+per layer) a prefill warms a small fraction of the routed set and
+decode misses dominate; the served-path h(C) on real weights is
+still unmeasured, and the 79.5× cut must not be quoted as a
+real-model figure.
+
+**Still unmeasured / follow-ups.** Real-model h(C) (the reuse
+protocol on real weights / real traffic); the LRU-vs-OPT gap on
+the real trace; water-filling across the 40 real layers (the
+per-layer capacity function exists, the $h_l$ curves do not);
+per-expert range fetch from vRAM (today's miss is served from the
+in-memory backing store — the fused gate_up/down tensors block
+per-expert reads through `VramWeightLoader.loadTensor`, which is
+per-tensor and cached; a live byte-traffic miss needs the range
+fetcher); server/mesh integration beyond the single-context
+scheduler (one cache per serving context today — no cross-context
+or cross-donor sharing, so V9 batching across contexts is not
+served by this cache); FP4 gated on perplexity (unchanged).

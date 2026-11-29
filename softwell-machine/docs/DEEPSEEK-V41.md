@@ -1550,6 +1550,53 @@ demo to the §7 spec — 6 decoder-only layers, no CED boundary —
 is a follow-up, recorded here rather than silently rewriting
 either side. §7's spec is unchanged.
 
+**Serving schedule (Program B, 2026-11-29).** The §7 *schedule*
+— all backbone layers on every token, incremental compression
+in decode, DSpark stage drafting — is now implemented as
+`prefillStack` / `decodeStepStack` / `generateStack` /
+`generateStackWithDspark` in `src/engine/deepseek41.ts` and
+served through the OpenAI-compatible API by
+`src/server/deepseek41-serve.ts` (`Deepseek41Scheduler` +
+`Deepseek41ServingFactory`; weights from staged vRAM, manifest
+and tokenizer from the staged copies, never the model
+directory). It runs over the existing 4-layer CED demo weights,
+not the 6-layer §7 spec model — the schedule is §7, the weights
+are the CED demo's. The CED engine (`generate` /
+`generateWithDspark`) and the 2+2 demo remain as the standalone
+mechanism proof and the trace mirror for the virtual-bandwidth
+program; the two schedules produce different tokens on the same
+weights by construction (§0.6(c) in the engine file), so served
+tokens are compared against `generateStack`, never against the
+CED `generate`. Measured (demo, "Hello", 8 tokens, greedy):
+served tokens byte-identical to the standalone stack engine
+(`test/deepseek41-serve.test.ts` 9/9); TTFT 70–127 ms;
+63–114 tok/s over 0.07–0.13 s (loadavg ~0.5, single reps, this
+host only — a 3.6M-param demo on a shared VM, not a real-model
+speed claim). DSpark stack acceptance on the demo's random
+weights is 0 (drafted 8, accepted 0) — exactness holds, speed
+does not follow. Gaps: the CLI does not yet wire the DeepSeek
+factory (`src/cli.ts` `buildFactory`); the scheduler is serial
+(one batch-1 engine state); temperature > 0 samples without
+drafting (S1b not implemented); the production worker path for
+vRAM-backed DeepSeek weights is untested (in-test staging is a
+stub copying staged vSSD bytes into fake vRAM).
+
+**Working-set figure discrepancy (recorded, not silently
+fixed).** §7's working set per token (hot 1,701,276 + routed
+589,824 = 2,291,100) did not reproduce under any counting
+convention tried during Program B. The 4-layer demo's measured
+stack working set is `stackDecodePerTokenBase` 1,441,096
+params/token (`src/engine/deepseek41-demo.ts`,
+`countDemoParams` — per-layer per-token: [273,090, 354,050,
+278,210, 273,090], indexer query part only, compressor key
+charged once per completed group). The doc's 4,943,620
+total-params figure DOES reconcile exactly (verified against
+`docs/research/deepseek41-counts.md`): q_lora_rank 32 + two
+router biases per layer + the layer-4 indexer without
+k_proj/k_norm. The 1,701,276 / 2,291,100 pair needs a fresh
+audit against the 6-layer spec before it is quoted; until
+then it stays as written here with this caveat.
+
 ---
 
 ## 8. Real-weights spot-check protocol
@@ -1727,6 +1774,15 @@ is ~6× too expensive relative to the real model (§7).
 | D6.4 correlation placement | **Conjecture** — measurement defined, no data |
 | Mixed-precision working set (13.33 GiB/token) | **Proven** arithmetic from D1; quality cost of FP8/FP4 vs BF16 **unmeasured** on real weights |
 | Metadata `total_parameters` vs inventory (30,720 gap) | **Recorded** (§0.3) — metadata omits both router-bias sets; byte total matches the full inventory exactly |
+| Served through the OpenAI-compatible API (Program B, 2026-11-29) | **Proven** on the demo — `test/deepseek41-serve.test.ts` 9/9: registry load + activation, SSE streaming + non-streaming, chat completions, serial scheduler + cancel, factory refusal of non-DeepSeek models |
+| §7 single-stack schedule served (`prefillStack` / `decodeStepStack`) | **Proven** on the 4-layer demo weights — prefill 4×T rows, decode 4×N rows, compressed KV grows in decode (3→7 groups), accounting exact to the param |
+| Stack DSpark exactness (S1a) | **Proven** on the demo — `generateStackWithDspark` tokens == `generateStack` tokens; acceptance 0 on random weights (drafted 8, accepted 0) |
+| Served TTFT / tok/s (demo, "Hello", 8 tokens) | **Measured** — TTFT 70–127 ms, 63–114 tok/s, loadavg ~0.5, single reps, this host only; a 3.6M-param demo, not a real-model speed claim |
+| CLI wiring of the DeepSeek factory | **Not built** — `src/cli.ts` `buildFactory` has no DeepSeek branch; serving today is via `Deepseek41ServingFactory` constructed in-process |
+| vRAM-backed DeepSeek weights on the production worker path | **Untested** — in-test staging is a stub (staged vSSD bytes copied into fake vRAM); the hypervisor/donor path has not carried DeepSeek |
+| Temperature > 0 serving | **Partial** — samples via `sampleLogits`, no drafting (S1b not implemented); greedy + DSpark is the served path |
+| 6-layer §7 demo re-frame | **Not built** — needs coordination with the virtual-bandwidth program (trace bench + `test/expert-cache.test.ts` pin the CED demo) |
+| §7 working-set figures (hot 1,701,276 / total 2,291,100) | **Unresolved** — did not reproduce under any counting convention tried in Program B; measured 4-layer stack working set is 1,441,096 params/token; see §7 note |
 
 ## 11. Open questions for the implementation workstreams
 

@@ -112,9 +112,13 @@
  *     is a placement/schedule reading of the config (see (b)): in this
  *     engine's standalone harness the encoder layers run once at prefill
  *     and the decoder layers run per decode token, reading the encoder's
- *     shared compressed KV. That schedule is this workstream's demo
- *     definition; the design doc must confirm it against the production
- *     CED wiring before integration.
+ *     shared compressed KV. That schedule is this workstream's ORIGINAL
+ *     demo definition, retained for the traced mirror and its tests.
+ *     The SERVING schedule is the single-stack one (prefillStack /
+ *     decodeStepStack: all backbone layers every token, incremental
+ *     compression in decode) — the shipped schedule per
+ *     docs/DEEPSEEK-V41.md §7. The two schedules produce different
+ *     tokens on the same weights; see §0.6(c).
  *
  * ---------------------------------------------------------------------------
  * 0.3  Demo model spec (FIXED — exactness is the contract; do not change
@@ -186,6 +190,37 @@
  * - BF16 repo total is 1,509 GB (index metadata total_size
  *   1,509,356,449,248 bytes; total_parameters 754,638,836,864), not
  *   ~650.9 GB.
+ *
+ * ---------------------------------------------------------------------------
+ * 0.6  Semantic resolutions found while implementing (for the design doc)
+ * ---------------------------------------------------------------------------
+ * (a) CED prefill compressor input (known deviation, NOT fixed — the
+ *     traced mirror in src/bench/deepseek41-trace.ts reproduces the CED
+ *     prefill line-for-line, and the real-weights spot-check did not
+ *     cover layer-1 compressor latents): the CED `prefill` computes a
+ *     kv_source layer's compressor latents from the layer's input
+ *     streams BEFORE the Engram update, while the attention in the same
+ *     layer reads the POST-Engram stream. The reference
+ *     (Block.forward) runs Engram first and the compressor inside
+ *     Attention.forward on the post-Engram normed input, so the two
+ *     differ whenever a kv_source layer also has an Engram (layer 1 in
+ *     the demo). The single-stack `prefillStack` / `decodeStepStack`
+ *     use the reference order (Engram, then norm, then compressor) —
+ *     which is also why the stack prefill and the stack decode agree
+ *     with each other across the prefill/decode split, where the
+ *     compressor's partial group carries over.
+ * (b) CED decode never compresses: `decodeStep` passes null latents, so
+ *     no decode token's KV ever enters the shared compressed cache —
+ *     the compressed KV freezes at prefill and the model can only reach
+ *     its own generated tokens through the sliding window. The reference
+ *     compresses incrementally in decode (compressor with startPos > 0).
+ *     `decodeStepStack` implements the incremental path; the CED method
+ *     is left as-is for the trace mirror.
+ * (c) Single-stack vs CED tokens differ on the same weights by
+ *     construction (different layers run in each phase). Token identity
+ *     is therefore always stated per schedule: served (stack) tokens
+ *     are compared against `generateStack` / `generateStackWithDspark`,
+ *     never against the CED `generate`.
  */
 
 import {
@@ -193,6 +228,7 @@ import {
   rmsNorm,
   silu,
 } from "./attention.ts";
+import type { ExpertCache } from "./expert-cache.ts";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -595,18 +631,36 @@ export function deepseekExpertForward(
   return matmulTransposeB(hidden, 1, inter, expert.down, hiddenSize, inter);
 }
 
-/** Full MoE block for one row: top-k routed experts + 1 shared expert. */
+/**
+ * Full MoE block for one row: top-k routed experts + 1 shared expert.
+ *
+ * `cacheAccess` is the serving fetch seam (Program C): when present,
+ * the router-selected experts are read through the set-difference LRU
+ * expert cache (V4+V7, src/engine/expert-cache.ts) instead of
+ * straight from `moe.experts` — a miss fetches the expert from the
+ * backing store (the load callback, i.e. the in-memory weights here)
+ * and a hit serves the resident copy. The cache changes which bytes
+ * move, never the numbers: the returned arrays are the same weights,
+ * so the computation — and the tokens — are identical with the cache
+ * on or off. When absent (the default) the reads go straight to
+ * `moe.experts`, exactly as before.
+ */
 export function deepseekMoeForward(
   x: Float32Array,
   moe: Deepseek41MoeWeights,
   cfg: Deepseek41Config,
+  cacheAccess?: { layerId: number; cache: ExpertCache },
 ): { out: Float32Array; routing: RoutingResult } {
   const hiddenSize = x.length;
   const routing = routeExperts(x, moe, cfg);
   const out = new Float32Array(hiddenSize);
+  const expertWeights: Deepseek41ExpertWeights[] =
+    cacheAccess === undefined
+      ? routing.indices.map((e) => moe.experts[e] as Deepseek41ExpertWeights)
+      : cacheAccess.cache.accessMany(cacheAccess.layerId, routing.indices, (e) => moe.experts[e] as Deepseek41ExpertWeights)
+          .values;
   for (let t = 0; t < routing.indices.length; t++) {
-    const e = routing.indices[t] as number;
-    const expert = moe.experts[e] as Deepseek41ExpertWeights;
+    const expert = expertWeights[t] as Deepseek41ExpertWeights;
     const expertOut = deepseekExpertForward(x, expert, cfg.swigluLimit);
     const w = routing.weights[t] as number;
     for (let i = 0; i < hiddenSize; i++) out[i] += w * (expertOut[i] as number);
@@ -1691,6 +1745,12 @@ export interface BlockRowOut {
  * this block's attn_pre. Engram (if the layer has one) runs BEFORE the
  * block, on the hc stream, and is applied by the caller — see
  * forwardBlockRow (this function takes the stream post-engram).
+ *
+ * `expertCache` is the serving fetch seam (Program C): when set, the
+ * MoE step reads the router-selected experts through it (see
+ * deepseekMoeForward); when undefined the reads go straight to the
+ * layer's weights, exactly as before. The model methods pass
+ * `this.expertCache` here.
  */
 export function forwardBlockRow(
   xHc: Float32Array,
@@ -1702,6 +1762,7 @@ export function forwardBlockRow(
   cfg: Deepseek41Config,
   compressLatent: Float32Array | null,
   counters: PhaseCounters,
+  expertCache?: ExpertCache,
 ): BlockRowOut {
   const dim = cfg.hiddenSize;
   const hc = cfg.hcMult;
@@ -1722,7 +1783,12 @@ export function forwardBlockRow(
   counters.params += layer.hcFfnFn.length + layer.hcFfnBase.length + layer.hcFfnScale.length;
   const ffnIn = hcPre(x, attnMix.pre, cfg);
   const normedFfn = rmsNorm(ffnIn, layer.postNorm, cfg.rmsNormEps);
-  const moe = deepseekMoeForward(normedFfn, layer.moe, cfg);
+  const moe = deepseekMoeForward(
+    normedFfn,
+    layer.moe,
+    cfg,
+    expertCache === undefined ? undefined : { layerId, cache: expertCache },
+  );
   counters.params +=
     layer.moe.router.length + layer.moe.routerBias.length +
     moe.routing.indices.reduce((n, e) => n + (layer.moe.experts[e] as Deepseek41ExpertWeights).gate.length + (layer.moe.experts[e] as Deepseek41ExpertWeights).up.length + (layer.moe.experts[e] as Deepseek41ExpertWeights).down.length, 0) +
@@ -1786,19 +1852,51 @@ export function snapshotModelState(s: Deepseek41ModelState): Deepseek41ModelStat
 /**
  * The standalone DeepSeek-V4.1 model.
  *
- * CED schedule (this workstream's demo definition, §0.2(h)): prefill
- * runs the ENCODER layers over the whole prompt; the encoder's
- * kv_source layer builds the shared compressed KV + index keys, which
- * the decoder reads. Decode runs the DECODER layers only, one token
- * at a time, on the token embedding, attending to [own sliding window
- * | encoder compressed KV]. The first decode input is the embedding
- * of the last prompt token. lm_head scores the final normed decoder
- * output (hc-collapsed with the last pre_mix).
+ * Two schedules share the same weights and primitives:
+ *
+ * - CED schedule (this workstream's ORIGINAL demo definition, §0.2(h)):
+ *   `prefill` runs the ENCODER layers over the whole prompt; the
+ *   encoder's kv_source layer builds the shared compressed KV + index
+ *   keys, which the decoder reads. `decodeStep` runs the DECODER layers
+ *   only. This schedule is RETAINED for the traced mirror
+ *   (src/bench/deepseek41-trace.ts) and the tests built on it
+ *   (test/deepseek41-demo.test.ts, test/expert-cache.test.ts) — do not
+ *   change its behaviour.
+ * - Single-stack schedule (the SHIPPED schedule, docs/DEEPSEEK-V41.md
+ *   §7): `prefillStack` / `decodeStepStack` run ALL backbone layers on
+ *   every token in both phases, with incremental compression in decode
+ *   (kv_source layers compress each decode token; a latent is yielded
+ *   only when its group completes) and Engram on every layer that has
+ *   one, in both phases. This is the schedule the serving path
+ *   (src/server/deepseek41-serve.ts) runs. `generateStack` is its plain
+ *   greedy generation; `generateStackWithDspark` adds the DSpark stage.
+ *   The CED and stack schedules produce DIFFERENT tokens on the same
+ *   weights (different computation) — that is expected, not a bug: the
+ *   stack schedule is the shipped one, the CED schedule is the demo's
+ *   original mechanism proof.
+ *
+ * lm_head scores the final normed output (hc-collapsed with the last
+ * pre_mix).
  */
 export class Deepseek41Model {
   readonly cfg: Deepseek41Config;
   readonly weights: Deepseek41ModelWeights;
   state: Deepseek41ModelState;
+  /**
+   * Set-difference LRU expert cache (Program C, V4+V7), or undefined
+   * for the plain path (no cache: every expert read goes straight to
+   * the weights). Set by the serving scheduler/factory
+   * (src/server/deepseek41-serve.ts) when a cache capacity is
+   * configured; the CED traced mirror (src/bench/deepseek41-trace.ts)
+   * keeps its own per-run cache and does not use this field. The
+   * cache is attached to the MODEL, not the state: a fresh state per
+   * sequence (reset at prefill) does not flush it, so reuse carries
+   * across sequences on the same serving context — as it would across
+   * sequences on one compute donor. Attaching a cache never changes
+   * the tokens (the cache returns the same weight arrays); it only
+   * changes which expert reads count as fetches.
+   */
+  expertCache: ExpertCache | undefined = undefined;
 
   constructor(cfg: Deepseek41Config, weights: Deepseek41ModelWeights) {
     this.cfg = cfg;
@@ -1900,6 +1998,7 @@ export class Deepseek41Model {
           cfg,
           p === 0 ? latents : null,
           st.prefill,
+          this.expertCache,
         );
         st.prefill.encoderRows++;
         nextStreams.push(out.xHc);
@@ -1931,7 +2030,7 @@ export class Deepseek41Model {
     for (let di = 0; di < cfg.numDecoderLayers; di++) {
       const li = cfg.numEncoderLayers + di;
       const layer = this.weights.decoderLayers[di] as Deepseek41LayerWeights;
-      const out = forwardBlockRow(xHc, preMix, li, pos, layer, st.csa2, cfg, null, ctr);
+      const out = forwardBlockRow(xHc, preMix, li, pos, layer, st.csa2, cfg, null, ctr, this.expertCache);
       ctr.decoderRows++;
       if (di === cfg.numDecoderLayers - 1) st.lastAttnInputMean = out.attnInputMean;
       xHc = out.xHc;
@@ -1960,6 +2059,226 @@ export class Deepseek41Model {
     return out;
   }
 
+  // -------------------------------------------------------------------------
+  // Single-stack schedule (§7 shipped schedule — the serving path).
+  // -------------------------------------------------------------------------
+
+  /**
+   * Single-stack prefill: run ALL backbone layers over the prompt, one
+   * layer at a time, positions in order. Unlike the CED `prefill`
+   * (encoder layers only), every layer runs here, so the compressed KV
+   * and index keys are built by every kv_source layer in the stack and
+   * every layer's window KV holds the prompt.
+   *
+   * Reference order per layer (unlike the CED prefill, whose compressor
+   * reads the PRE-Engram stream — a known deviation, see §0.6):
+   * Engram first (post-Engram streams for all rows), then the
+   * compressor over the post-Engram normed rows for the whole chunk,
+   * then the row loop over the post-Engram streams. The compressor's
+   * partial-group state and the shared compressed KV are continuous
+   * with `decodeStepStack` below: a group left partial by the prefill
+   * completes on a later decode token.
+   * Returns the last prompt token id (the first decode input).
+   */
+  prefillStack(promptIds: number[]): number {
+    const cfg = this.cfg;
+    const st = this.state;
+    if (promptIds.length === 0) throw new Error("prefillStack: empty prompt");
+    st.promptLen = promptIds.length;
+    st.prefill.tokens += promptIds.length;
+    st.prefill.params += promptIds.length * cfg.hiddenSize; // embed rows
+    st.tokenHistory.push(...promptIds);
+    const layers = allBackboneLayers(this.weights);
+    let streams: Float32Array[] = promptIds.map((t) => this.embedTokenHc(t));
+    let preMixes: Float32Array[] = promptIds.map(() => identityPreMix(cfg));
+    for (let li = 0; li < layers.length; li++) {
+      const layer = layers[li] as Deepseek41LayerWeights;
+      const ratio = cfg.compressRatios[li] as number;
+      const isKvSource = cfg.kvSourceLayerIds.includes(li);
+      // Post-Engram streams for all rows (Engram runs before the block).
+      const postStreams: Float32Array[] = [];
+      for (let p = 0; p < promptIds.length; p++) {
+        let xHc = streams[p] as Float32Array;
+        if (layer.engram !== undefined && cfg.engramLayerIds.includes(li)) {
+          const table = this.weights.engramTables.get(li);
+          if (table === undefined) throw new Error(`prefillStack: engram table missing for layer ${li}`);
+          const hashIds = engramHashIds(st.tokenHistory, p, st.engramLayout, cfg);
+          const li2 = st.engramLayout.layerIds.indexOf(li);
+          const cols = (cfg.engramMaxNgramSize - 1) * cfg.engramNHeads;
+          const layerHashes = hashIds.subarray(li2 * cols, (li2 + 1) * cols);
+          xHc = engramForward(xHc, layerHashes, table, layer.engram, cfg);
+          st.prefill.params += layer.engram.wkv.length + layer.engram.qWeight.length + layer.engram.kWeight.length;
+        }
+        postStreams.push(xHc);
+      }
+      // Compressor latents for the whole prompt (kv_source only), from
+      // the post-Engram normed rows.
+      let latents: Float32Array | null = null;
+      if (ratio > 0 && isKvSource && layer.attn.compressor !== undefined) {
+        const compState =
+          st.csa2.compressorState.get(li) ?? newCompressorState(ratio, cfg.headDim);
+        st.csa2.compressorState.set(li, compState);
+        const normedRows = new Float32Array(promptIds.length * cfg.hiddenSize);
+        for (let p = 0; p < promptIds.length; p++) {
+          const collapsed = hcPre(postStreams[p] as Float32Array, preMixes[p] as Float32Array, cfg);
+          normedRows.set(rmsNorm(collapsed, layer.inputNorm, cfg.rmsNormEps), p * cfg.hiddenSize);
+        }
+        latents = compressorForward(normedRows, promptIds.length, 0, ratio, layer.attn.compressor, compState, cfg);
+        st.prefill.params +=
+          layer.attn.compressor.kvProj.length + layer.attn.compressor.kvNorm.length +
+          (layer.attn.compressor.wgate?.length ?? 0);
+      }
+      const nextStreams: Float32Array[] = [];
+      const nextPreMixes: Float32Array[] = [];
+      for (let p = 0; p < promptIds.length; p++) {
+        // Only the FIRST row of a chunk carries the latents (they were
+        // computed for the whole chunk); later rows pass null so the
+        // cache is appended exactly once.
+        const out = forwardBlockRow(
+          postStreams[p] as Float32Array,
+          preMixes[p] as Float32Array,
+          li,
+          p,
+          layer,
+          st.csa2,
+          cfg,
+          p === 0 ? latents : null,
+          st.prefill,
+          this.expertCache,
+        );
+        if (li < cfg.numEncoderLayers) st.prefill.encoderRows++;
+        else st.prefill.decoderRows++;
+        nextStreams.push(out.xHc);
+        nextPreMixes.push(out.ffnPre);
+      }
+      streams = nextStreams;
+      preMixes = nextPreMixes;
+    }
+    st.position = promptIds.length;
+    return promptIds[promptIds.length - 1] as number;
+  }
+
+  /**
+   * One single-stack decode step: run ALL backbone layers on `tokenId`
+   * at the current position and return the greedy next-token id +
+   * logits. `counters` selects which phase the weight reads are
+   * charged to (decode for real generation, verify for speculative
+   * checks).
+   *
+   * Two things the CED `decodeStep` does not do, because its decoder
+   * layers own no compressor or Engram: (a) Engram runs before the
+   * block on every layer that has one (layer 1 in the demo), in the
+   * reference order (Engram, then norm, then compressor, then
+   * attention); (b) kv_source layers compress this token's normed
+   * attention input incrementally — the compressor state carries the
+   * partial group across the prefill/decode split, and a latent is
+   * yielded (and its index key built) only when the group completes.
+   * Without (b) the compressed KV would freeze at prefill and the
+   * model could never attend to its own generated tokens through it.
+   */
+  decodeStepStack(tokenId: number, counters?: PhaseCounters): { nextToken: number; logits: Float32Array } {
+    const cfg = this.cfg;
+    const st = this.state;
+    const ctr = counters ?? st.decode;
+    const pos = st.position;
+    ctr.tokens++;
+    ctr.params += cfg.hiddenSize; // embed row
+    st.tokenHistory.push(tokenId);
+    let xHc = this.embedTokenHc(tokenId);
+    let preMix = identityPreMix(cfg);
+    const layers = allBackboneLayers(this.weights);
+    for (let li = 0; li < layers.length; li++) {
+      const layer = layers[li] as Deepseek41LayerWeights;
+      const ratio = cfg.compressRatios[li] as number;
+      // Engram writes into the residual stream before the block.
+      if (layer.engram !== undefined && cfg.engramLayerIds.includes(li)) {
+        const table = this.weights.engramTables.get(li);
+        if (table === undefined) throw new Error(`decodeStepStack: engram table missing for layer ${li}`);
+        const hashIds = engramHashIds(st.tokenHistory, pos, st.engramLayout, cfg);
+        const li2 = st.engramLayout.layerIds.indexOf(li);
+        const cols = (cfg.engramMaxNgramSize - 1) * cfg.engramNHeads;
+        const layerHashes = hashIds.subarray(li2 * cols, (li2 + 1) * cols);
+        xHc = engramForward(xHc, layerHashes, table, layer.engram, cfg);
+        ctr.params += layer.engram.wkv.length + layer.engram.qWeight.length + layer.engram.kWeight.length;
+      }
+      // Incremental compression for this token (kv_source layers only).
+      // The normed input is the same one forwardBlockRow will use
+      // (post-Engram hc-collapsed input, input_layernorm) — computed
+      // twice, identically, so the compressor and the attention agree.
+      let latent: Float32Array | null = null;
+      if (ratio > 0 && cfg.kvSourceLayerIds.includes(li) && layer.attn.compressor !== undefined) {
+        const normed = rmsNorm(hcPre(xHc, preMix, cfg), layer.inputNorm, cfg.rmsNormEps);
+        const compState =
+          st.csa2.compressorState.get(li) ?? newCompressorState(ratio, cfg.headDim);
+        st.csa2.compressorState.set(li, compState);
+        latent = compressorForward(normed, 1, pos, ratio, layer.attn.compressor, compState, cfg);
+        ctr.params +=
+          layer.attn.compressor.kvProj.length + layer.attn.compressor.kvNorm.length +
+          (layer.attn.compressor.wgate?.length ?? 0);
+      }
+      const out = forwardBlockRow(xHc, preMix, li, pos, layer, st.csa2, cfg, latent, ctr, this.expertCache);
+      if (li < cfg.numEncoderLayers) ctr.encoderRows++;
+      else ctr.decoderRows++;
+      if (li === layers.length - 1) st.lastAttnInputMean = out.attnInputMean;
+      xHc = out.xHc;
+      preMix = out.ffnPre;
+    }
+    ctr.params += this.weights.lmHead.length + this.weights.finalNorm.length;
+    const logits = this.logitsFromDecoder(xHc, preMix);
+    st.position = pos + 1;
+    return { nextToken: Deepseek41Model.argmax(logits), logits };
+  }
+
+  /**
+   * Greedy generation on the single-stack schedule: prefillStack, then
+   * decodeStepStack until maxTokens or EOS. Returns generated ids
+   * (excluding the prompt).
+   */
+  generateStack(promptIds: number[], maxTokens: number, eosId?: number): number[] {
+    const lastPrompt = this.prefillStack(promptIds);
+    const out: number[] = [];
+    let input = lastPrompt;
+    for (let i = 0; i < maxTokens; i++) {
+      const { nextToken } = this.decodeStepStack(input);
+      out.push(nextToken);
+      if (eosId !== undefined && nextToken === eosId) break;
+      input = nextToken;
+    }
+    return out;
+  }
+
+  /**
+   * Greedy generation on the single-stack schedule WITH DSpark
+   * verification: prefillStack, then dsparkRound per round with the
+   * stack decode step. Returns the generated ids plus the measured
+   * draft/accept counts. Tokens are identical to `generateStack` (S1a
+   * greedy exactness) — the DSpark test in test/deepseek41-demo.test.ts
+   * asserts that for the CED schedule, and the serving test asserts it
+   * for this one.
+   */
+  generateStackWithDspark(
+    promptIds: number[],
+    maxTokens: number,
+    eosId?: number,
+  ): { tokens: number[]; drafted: number; accepted: number } {
+    const lastPrompt = this.prefillStack(promptIds);
+    const tokens: number[] = [];
+    let drafted = 0;
+    let accepted = 0;
+    let input = lastPrompt;
+    const stepFn = (tokenId: number, counters?: PhaseCounters): { nextToken: number; logits: Float32Array } =>
+      this.decodeStepStack(tokenId, counters);
+    while (tokens.length < maxTokens) {
+      const round = dsparkRound(this, input, maxTokens - tokens.length, eosId, stepFn);
+      tokens.push(...round.tokens);
+      drafted += round.drafted;
+      accepted += round.accepted;
+      if (round.hitEos) break;
+      input = round.nextInput;
+    }
+    return { tokens, drafted, accepted };
+  }
+
   /** Per-phase active-parameter accounting (weight elements touched). */
   accounting(): {
     prefillParamsPerToken: number;
@@ -1968,6 +2287,10 @@ export class Deepseek41Model {
     prefillDecoderRows: number;
     decodeEncoderRows: number;
     decodeDecoderRows: number;
+    /** Prefill rows across the whole backbone (encoder + decoder rows). */
+    prefillBackboneRows: number;
+    /** Decode rows across the whole backbone. */
+    decodeBackboneRows: number;
   } {
     const st = this.state;
     return {
@@ -1977,6 +2300,8 @@ export class Deepseek41Model {
       prefillDecoderRows: st.prefill.decoderRows,
       decodeEncoderRows: st.decode.encoderRows,
       decodeDecoderRows: st.decode.decoderRows,
+      prefillBackboneRows: st.prefill.encoderRows + st.prefill.decoderRows,
+      decodeBackboneRows: st.decode.encoderRows + st.decode.decoderRows,
     };
   }
 }
@@ -2088,7 +2413,18 @@ export function dsparkForwardSpec(
     const ffnMix = hcMixes(x, layer.hcFfnFn, layer.hcFfnScale, layer.hcFfnBase, cfg);
     const ffnIn = hcPre(x, attnMix.pre, cfg);
     const normedFfn = rmsNorm(ffnIn, layer.postNorm, cfg.rmsNormEps);
-    const moe = deepseekMoeForward(normedFfn, layer.moe, cfg);
+    // The draft stage is its own MoE layer (id = numBackboneLayers):
+    // its per-token expert reads go through the same cache as the
+    // backbone's, under that layer id, so the draft's fetches are
+    // counted in the same serving fetch accounting.
+    const moe = deepseekMoeForward(
+      normedFfn,
+      layer.moe,
+      cfg,
+      model.expertCache === undefined
+        ? undefined
+        : { layerId: numBackboneLayers(cfg), cache: model.expertCache },
+    );
     x = hcPost(moe.out, x, ffnMix.post, ffnMix.comb, cfg);
     preMix = ffnMix.pre;
     blockOut.push(x);
@@ -2124,20 +2460,104 @@ export function dsparkForwardSpec(
 }
 
 /**
- * Greedy generation WITH DSpark verification (S1 greedy path).
+ * One DSpark draft+verify round (the loop body of generateWithDspark,
+ * shared by the CED and single-stack schedules).
  *
- * Invariant: `input` is the last emitted token and the next main step
- * feeds it. A round: the main step feeds `input` and emits t; DSpark
- * drafts d1..dK (predictions for the positions after t); verification
- * feeds t, then each accepted draft, one token at a time, comparing
- * the main model's prediction after each feed with the next draft
- * token. A match accepts the draft; a mismatch emits the main model's
- * prediction as the correction token and ends the round. If all K
- * drafts are accepted, one extra feed of dK yields a bonus token.
- * No state rollback is needed: every feed is of an already-emitted
- * token, so the KV stays consistent in both the accept and reject
- * paths (this is the single-token-feed form of S1; a batched verifier
- * would need the snapshot/restore helpers above).
+ * `input` is the last emitted token; the round feeds it to the main
+ * model (one step via `stepFn`), which emits t; DSpark drafts d1..dK
+ * (predictions for the positions after t); verification feeds t, then
+ * each accepted draft, one token at a time, comparing the main model's
+ * prediction after each feed with the next draft token. A match accepts
+ * the draft; a mismatch emits the main model's prediction as the
+ * correction token and ends the round. If all K drafts are accepted,
+ * one extra feed of dK yields a bonus token. No state rollback is
+ * needed: every feed is of an already-emitted token, so the KV stays
+ * consistent in both the accept and reject paths (the single-token-feed
+ * form of S1; a batched verifier would need the snapshot/restore
+ * helpers above).
+ *
+ * `stepFn` is the schedule's decode step (`decodeStep` for CED,
+ * `decodeStepStack` for the single-stack schedule); the verify feeds
+ * charge the `verify` counters. `remaining` caps the round's output
+ * (the main token always emits; drafts/bonus only while budget
+ * remains). Returns the emitted ids (main token first), the draft /
+ * accept counts, the token to feed next, and whether EOS was hit.
+ */
+export interface DsparkRoundResult {
+  tokens: number[];
+  drafted: number;
+  accepted: number;
+  nextInput: number;
+  hitEos: boolean;
+}
+
+export function dsparkRound(
+  model: Deepseek41Model,
+  input: number,
+  remaining: number,
+  eosId: number | undefined,
+  stepFn: (
+    tokenId: number,
+    counters?: PhaseCounters,
+  ) => { nextToken: number; logits: Float32Array },
+): DsparkRoundResult {
+  const cfg = model.cfg;
+  const step = stepFn(input);
+  const tokens: number[] = [step.nextToken];
+  if (eosId !== undefined && step.nextToken === eosId) {
+    return { tokens, drafted: 0, accepted: 0, nextInput: step.nextToken, hitEos: true };
+  }
+  if (remaining <= 1) {
+    return { tokens, drafted: 0, accepted: 0, nextInput: step.nextToken, hitEos: false };
+  }
+  const mainHidden = model.state.lastAttnInputMean;
+  if (mainHidden === null) {
+    return { tokens, drafted: 0, accepted: 0, nextInput: step.nextToken, hitEos: false };
+  }
+  const draft = dsparkForwardSpec(model, mainHidden, step.nextToken, model.state.position);
+  if (draft === null) {
+    return { tokens, drafted: 0, accepted: 0, nextInput: step.nextToken, hitEos: false };
+  }
+  const drafted = cfg.dsparkBlockSize;
+  let accepted = 0;
+  let prev = step.nextToken;
+  let hitEos = false;
+  for (let i = 1; i < draft.outputIds.length; i++) {
+    if (tokens.length >= remaining) break;
+    const draftTok = draft.outputIds[i] as number;
+    const verify = stepFn(prev, model.state.verify);
+    if (verify.nextToken === draftTok) {
+      accepted++;
+      tokens.push(draftTok);
+      if (eosId !== undefined && draftTok === eosId) {
+        prev = draftTok;
+        hitEos = true;
+        break;
+      }
+      prev = draftTok;
+      if (tokens.length >= remaining) break;
+      if (i === draft.outputIds.length - 1) {
+        // All drafts accepted: one extra feed of the last draft
+        // yields the S1 bonus token.
+        const bonus = stepFn(prev, model.state.verify);
+        tokens.push(bonus.nextToken);
+        prev = bonus.nextToken;
+        if (eosId !== undefined && bonus.nextToken === eosId) hitEos = true;
+      }
+    } else {
+      // Mismatch: the main model's prediction is the correction.
+      tokens.push(verify.nextToken);
+      prev = verify.nextToken;
+      if (eosId !== undefined && verify.nextToken === eosId) hitEos = true;
+      break;
+    }
+  }
+  return { tokens, drafted, accepted, nextInput: prev, hitEos };
+}
+
+/**
+ * Greedy generation WITH DSpark verification (S1 greedy path).
+ * Prefill, then one dsparkRound per round until maxTokens or EOS.
  * Returns the generated ids plus the measured draft/accept counts.
  */
 export function generateWithDspark(
@@ -2146,62 +2566,22 @@ export function generateWithDspark(
   maxTokens: number,
   eosId?: number,
 ): { tokens: number[]; drafted: number; accepted: number } {
-  const cfg = model.cfg;
   const lastPrompt = model.prefill(promptIds);
   const tokens: number[] = [];
   let drafted = 0;
   let accepted = 0;
   let input = lastPrompt;
+  const stepFn = (
+    tokenId: number,
+    counters?: PhaseCounters,
+  ): { nextToken: number; logits: Float32Array } => model.decodeStep(tokenId, counters);
   while (tokens.length < maxTokens) {
-    const step = model.decodeStep(input);
-    tokens.push(step.nextToken);
-    if (eosId !== undefined && step.nextToken === eosId) break;
-    if (tokens.length >= maxTokens) break;
-    const mainHidden = model.state.lastAttnInputMean;
-    if (mainHidden === null) {
-      input = step.nextToken;
-      continue;
-    }
-    const draft = dsparkForwardSpec(model, mainHidden, step.nextToken, model.state.position);
-    if (draft === null) {
-      input = step.nextToken;
-      continue;
-    }
-    drafted += cfg.dsparkBlockSize;
-    // Verify d1..dK. `prev` is the token to feed next (already emitted).
-    let prev = step.nextToken;
-    let rejected = false;
-    for (let i = 1; i < draft.outputIds.length; i++) {
-      const draftTok = draft.outputIds[i] as number;
-      const verify = model.decodeStep(prev, model.state.verify);
-      if (verify.nextToken === draftTok) {
-        accepted++;
-        tokens.push(draftTok);
-        if (eosId !== undefined && draftTok === eosId) {
-          rejected = true;
-          prev = draftTok;
-          break;
-        }
-        prev = draftTok;
-        if (tokens.length >= maxTokens) break;
-        if (i === draft.outputIds.length - 1) {
-          // All drafts accepted: one extra feed of the last draft
-          // yields the S1 bonus token.
-          const bonus = model.decodeStep(prev, model.state.verify);
-          tokens.push(bonus.nextToken);
-          prev = bonus.nextToken;
-        }
-      } else {
-        // Mismatch: the main model's prediction is the correction.
-        tokens.push(verify.nextToken);
-        prev = verify.nextToken;
-        rejected = true;
-        break;
-      }
-    }
-    void rejected;
-    if (eosId !== undefined && tokens[tokens.length - 1] === eosId) break;
-    input = prev;
+    const round = dsparkRound(model, input, maxTokens - tokens.length, eosId, stepFn);
+    tokens.push(...round.tokens);
+    drafted += round.drafted;
+    accepted += round.accepted;
+    if (round.hitEos) break;
+    input = round.nextInput;
   }
   return { tokens, drafted, accepted };
 }

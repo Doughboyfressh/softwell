@@ -747,6 +747,67 @@ are the refactor's own exit criteria; P4–P8 are integration criteria.
   recorded: activation reads the manifest from the staged copy and
   the tokenizer from staged vSSD, never from disk.
 
+## 7c. Zero-copy decode (Program D), done 2026-11-29
+
+- **The problem, measured.** Every decode token called `cache.read()`
+  once per layer, and `read()` allocates fresh `Float32Array`s and
+  copies the whole prefix into them. Measured on SmolLM-135M
+  (30 layers, kvDim 192) with a counting wrapper around the cache
+  (`scripts/bench-longctx-copy.ts`, results in
+  `bench-longctx-copy-{before,after}.json`): **10.09 MiB copied per
+  decode token at kvLen 221, 44.36 MiB at kvLen 1001, 45.37 MiB at
+  1024, 90.37 MiB at 2048, 180.37 MiB at 4096** — 30 `read()` calls
+  per token, one per layer. Prefill copied too (1,078 MiB over a
+  221-token prefill, 22,039 MiB over a 1001-token prefill), because
+  the exact-attention prefill rows go through the same per-row path.
+- **The fix.** `PagedKVCache.readAppend()` (optional, `src/contracts.ts`):
+  append one K/V row, return the full prefix `[0..pos]` as segments —
+  views into the cache's own block storage, no copy. Implemented by
+  `BlockPagedKVCache` (`src/scheduler/kvcache.ts`); the engine
+  (`src/engine/transformer.ts` `forwardLayer`) uses it on the exact
+  fp32 path, attending with the new `groupedQueryAttentionSegments()`
+  (`src/engine/attention.ts`), which scores the segments in place
+  with arithmetic identical to `groupedQueryAttention` (bit-identical
+  outputs, pinned in `test/zero-copy-attention.test.ts`). A dense
+  prefix is enforced by a per-(seq, layer) high-water marker:
+  `readAppend` throws on a gap instead of returning zero rows.
+  Segments are valid only until the next append/free for that
+  sequence/layer; the engine consumes them immediately. A cache that
+  does not implement `readAppend` (the vRAM cache — its prefix lives
+  on remote donors) leaves it undefined and the engine falls back to
+  append + read, unchanged.
+- **Measured after.** Prefix bytes copied per decode token: **0.00 MiB
+  at every tested kvLen (221, 1001, 1024, 2048, 4096)** — `read()` is
+  never called on the decode path (0 calls/token; 30 `readAppend`
+  calls/token). The same prefix bytes are still *read*, in place:
+  10.09 / 44.36 / 45.37 / 90.37 / 180.37 MiB per token as views.
+  The one-row append writes (45 KiB/token at this geometry) still
+  happen — they are the append itself, not the prefix copy.
+- **Token identity.** Greedy decode tokens identical before/after at
+  kvLen 221 (16× token 260) and kvLen 1001 (16 tokens, same sequence
+  including the 30/378 alternation), and bitwise-identical logits on
+  demo-100m zero-copy vs copy path
+  (`test/zero-copy-attention.test.ts`, 13/13 pass).
+- **tok/s: no clean movement claimed.** Decode tok/s before → after:
+  5.79 → 5.86 (221), 1.29 → 2.07 (real 1001), 2.64 → 3.74 (1024),
+  2.03 → 3.31 (2048), 0.63 → 2.20 (4096). The before-run's long
+  numbers are confounded: loadavg hit 7.12 during the before-run
+  (parallel test runs overlapped it) vs ~2.1 at the end of the
+  after-run, so the before/after tok/s gap is host noise, not a
+  measured win. The host is compute-bound, as earlier programs found;
+  the win is bytes copied, reported as such. A back-to-back re-run on
+  a quiet host could check whether the 4096 tok/s gap is real.
+- **What it does not cover.** Landmark/sparse attention and quantized
+  KV still take the copy path — they need the full concatenated
+  arrays for block stats / packed KV (`blockStatsFor`, `packedKvFor`).
+  The vRAM cache still copies (its `read()` assembles from staged
+  chunks; a vRAM-side in-place attention kernel is the §8 follow-up).
+  Prefill still costs O(n²) attention through the per-row path — the
+  copy inside it is gone, but prefill at 2k/4k was not run end-to-end
+  (~15 min / ~1 h); the 2k/4k decode numbers above use a synthetic
+  cache fill (seeded pseudo-random K/V, identical before/after),
+  which is valid for decode cost because decode depends only on kvLen.
+
 ## 8. Risks and open questions for the integration workstream
 
 - The remote `VramAccess` transport (§1.4) is the largest remaining

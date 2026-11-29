@@ -12,7 +12,7 @@
  * numKvHeads may be < numAttentionHeads).
  */
 
-import type { PagedKVCache } from "../contracts.ts";
+import type { KvSegment, PagedKVCache } from "../contracts.ts";
 
 interface Block {
   /** layer -> keys for this block, shape [blockSize, kvDim], row-major. */
@@ -35,6 +35,16 @@ export class BlockPagedKVCache implements PagedKVCache {
    * Table entry i covers logical positions [i * blockSize, (i+1) * blockSize).
    */
   private readonly tables: Map<string, Map<number, number[]>>;
+  /**
+   * `${seqId}:${layer}` -> length of the dense prefix [0..filled)
+   * appended so far. readAppend trusts this, not the block tables: a
+   * block's K/V array exists once ANY row in it was written, so the
+   * tables alone cannot prove the prefix is dense. append() extends it
+   * only on an in-order append; overwrites (speculative rejection) leave
+   * it; a gap leaves it short and readAppend throws instead of handing
+   * back zero rows. Cleared by free()/close() with the tables.
+   */
+  private readonly filled = new Map<string, number>();
 
   constructor(blockSize: number, totalBlocks: number, numKvHeads: number, headDim: number) {
     if (!Number.isInteger(blockSize) || blockSize <= 0) {
@@ -128,6 +138,82 @@ export class BlockPagedKVCache implements PagedKVCache {
     const start = offsetInBlock * this.kvDim;
     keys.set(key, start);
     values.set(value, start);
+    // Extend the dense-prefix marker only on an in-order append.
+    const filledKey = `${seqId}:${layer}`;
+    if (position === (this.filled.get(filledKey) ?? 0)) {
+      this.filled.set(filledKey, position + 1);
+    }
+  }
+
+  /**
+   * Zero-copy decode path (Program D): append one K/V row at `position`,
+   * then return the full prefix [0..position] as views into the blocks'
+   * own K/V arrays — no allocation, no copy. Each segment is a subarray
+   * of one block's [blockSize, kvDim] array, so a segment boundary falls
+   * on a block boundary and the last segment is the partial tail block.
+   *
+   * The views are valid only until the next append/free for this
+   * sequence/layer (a later append writes into the same block storage;
+   * free may hand the blocks to another sequence). Consume them before
+   * the next cache call — the engine does (attention runs immediately).
+   *
+   * Throws on a gap in the prefix instead of returning zero rows: if
+   * `position` is past the dense prefix, some earlier position was never
+   * appended and the prefix is not really there.
+   */
+  async readAppend(
+    seqId: string,
+    layer: number,
+    position: number,
+    key: Float32Array,
+    value: Float32Array,
+  ): Promise<KvSegment[]> {
+    if (!Number.isInteger(position) || position < 0) {
+      throw new Error(`BlockPagedKVCache.readAppend: position must be a non-negative integer, got ${position}`);
+    }
+    if (key.length !== this.kvDim || value.length !== this.kvDim) {
+      throw new Error(
+        `BlockPagedKVCache.readAppend: key/value must have ${this.kvDim} floats ` +
+          `(numKvHeads=${this.numKvHeads} * headDim=${this.headDim}), ` +
+          `got key.length=${key.length}, value.length=${value.length}`,
+      );
+    }
+    const filledKey = `${seqId}:${layer}`;
+    const filled = this.filled.get(filledKey) ?? 0;
+    if (position > filled) {
+      throw new Error(
+        `BlockPagedKVCache.readAppend: gap in prefix for seq ${seqId} layer ${layer}: ` +
+          `position ${position} requested but the dense prefix only reaches ${filled} ` +
+          `(positions ${filled}..${position - 1} were never appended)`,
+      );
+    }
+    await this.append(seqId, layer, position, key, value);
+    const table = this.tables.get(seqId)?.get(layer);
+    if (table === undefined) {
+      throw new Error(`BlockPagedKVCache.readAppend: no blocks allocated for seq ${seqId} layer ${layer}`);
+    }
+    const totalRows = position + 1;
+    const numBlocks = Math.ceil(totalRows / this.blockSize);
+    const segments: KvSegment[] = [];
+    for (let b = 0; b < numBlocks; b++) {
+      const blockId = table[b] as number;
+      const block = this.blocks[blockId] as Block;
+      const blockKeys = block.keysByLayer.get(layer);
+      const blockValues = block.valuesByLayer.get(layer);
+      if (blockKeys === undefined || blockValues === undefined) {
+        throw new Error(
+          `BlockPagedKVCache.readAppend: no K/V written yet for seq ${seqId} layer ${layer} block ${b}`,
+        );
+      }
+      const rowsInBlock = Math.min(this.blockSize, totalRows - b * this.blockSize);
+      segments.push({
+        keys: blockKeys.subarray(0, rowsInBlock * this.kvDim),
+        values: blockValues.subarray(0, rowsInBlock * this.kvDim),
+        start: b * this.blockSize,
+        length: rowsInBlock,
+      });
+    }
+    return segments;
   }
 
   /**
@@ -184,6 +270,9 @@ export class BlockPagedKVCache implements PagedKVCache {
       }
     }
     this.tables.delete(seqId);
+    for (const key of [...this.filled.keys()]) {
+      if (key.startsWith(`${seqId}:`)) this.filled.delete(key);
+    }
   }
 
   /** Release everything: all sequences, all blocks back on the free-list. */
@@ -199,6 +288,7 @@ export class BlockPagedKVCache implements PagedKVCache {
       }
     }
     this.tables.clear();
+    this.filled.clear();
   }
 
   usedBlocks(): number {
