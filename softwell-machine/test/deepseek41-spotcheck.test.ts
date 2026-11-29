@@ -460,9 +460,17 @@ function skipIfAbsent(t: { skip: (msg: string) => void }): boolean {
 // ---------------------------------------------------------------------------
 
 test("tokenizer ids + index semantics (§0.2a/b) + DSpark hunt (obliterated index)", () => {
-  const tok = loadTokenizer(join(REPO_ROOT, "models", "deepseek41"));
-  const ids = tok.encode(PROMPT);
-  assert.deepEqual(ids, TOKEN_IDS, "tokenizer ids for the fixed prompt");
+  // The tokenizer-ids check needs the 10 MB tokenizer.json, which is
+  // never pushed to the repo (push size limit); without it the loader
+  // falls back to byte ids. The index checks below need only the
+  // pushed index/config and always run.
+  if (existsSync(join(REPO_ROOT, "models", "deepseek41", "tokenizer.json"))) {
+    const tok = loadTokenizer(join(REPO_ROOT, "models", "deepseek41"));
+    const ids = tok.encode(PROMPT);
+    assert.deepEqual(ids, TOKEN_IDS, "tokenizer ids for the fixed prompt");
+  } else {
+    console.log("[spotcheck] SKIP tokenizer ids: models/deepseek41/tokenizer.json not present (10 MB tokenizer is never pushed to the repo)");
+  }
   assert.deepEqual(REF_HASH_IDS.token_ids, TOKEN_IDS);
   assert.deepEqual(REF_HASH_IDS.compressed_ids, [237, 5095, 251, 7208, 242, 9055, 16]);
   assert.equal(REF_HASH_IDS.compressed_pad_id, 2);
