@@ -38,7 +38,7 @@ import type {
   VramAllocation,
 } from "../contracts.ts";
 import type { ModelRegistry } from "./registry.ts";
-import { SoftwellServer } from "../api/server.ts";
+import { DEFAULT_API_HOST, SoftwellServer } from "../api/server.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -203,6 +203,8 @@ export class VirtualServer implements ServingResolver, AdmissionControl {
         getCluster:
           this.deps.getCluster ?? (() => this.fallbackClusterSnapshot()),
         port: this.options.port,
+        host: this.options.host,
+        ownerPublicKey: this.options.ownerPublicKey,
         requestTimeoutMs: this.options.requestTimeoutMs,
         onShutdown: () => this.requestShutdown(),
       });
@@ -393,6 +395,16 @@ export class VirtualServer implements ServingResolver, AdmissionControl {
   /** Actual HTTP port the API server is listening on (null before boot). */
   getApiPort(): number | null {
     return this.apiPortValue;
+  }
+
+  /** Host the serving API is bound to (the configured host, or the loopback default). */
+  getApiHost(): string {
+    return this.options.host ?? DEFAULT_API_HOST;
+  }
+
+  /** Whether signed-request auth is enabled on the serving API. */
+  isApiAuthEnabled(): boolean {
+    return this.apiServer?.isAuthEnabled() ?? false;
   }
 
   // -- AdmissionControl -----------------------------------------------------

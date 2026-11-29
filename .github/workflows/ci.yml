@@ -38,6 +38,6 @@ jobs:
       - working-directory: softwell-machine
         run: npm ci
       - working-directory: softwell-machine
-        run: npm run make-demo-model && npm run make-demo-model-100m
+        run: npm run make-demo-model && npm run make-demo-model-100m && npm run make-demo-model-deepseek41
       - working-directory: softwell-machine
         run: node --test --test-concurrency=1 --test-shard=${{ matrix.shard }} test/*.test.ts

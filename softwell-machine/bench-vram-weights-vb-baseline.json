@@ -1,0 +1,180 @@
+{
+  "label": "vb-baseline",
+  "date": "2026-11-23T23:14:57.757Z",
+  "model": "demo-100m",
+  "params": 104365056,
+  "workers": 1,
+  "mesh_port": 18512,
+  "api_port": 18522,
+  "prompt": "Hello world",
+  "max_tokens": 8,
+  "temperature": 0,
+  "host": {
+    "node": "v24.22.1",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "cpu_model": "AMD EPYC 9D25 126-Core Processor",
+    "total_mem_mib": 7934,
+    "free_mem_mib": 1271,
+    "free_m_output": "total        used        free      shared  buff/cache   available\nMem:            7934        6663         248          80        1350        1270\nSwap:           1023          31         992",
+    "loadavg": [
+      0.07,
+      0.27,
+      0.15
+    ]
+  },
+  "runs": [
+    {
+      "rep": 1,
+      "ttft_ms": 3988,
+      "decode_tok_per_s": 9.1,
+      "total_ms": 4867,
+      "content_tokens": 8,
+      "data_events": 9,
+      "content": "CCCCCCCC"
+    },
+    {
+      "rep": 2,
+      "ttft_ms": 2067,
+      "decode_tok_per_s": 9.43,
+      "total_ms": 2915,
+      "content_tokens": 8,
+      "data_events": 9,
+      "content": "CCCCCCCC"
+    },
+    {
+      "rep": 3,
+      "ttft_ms": 2108,
+      "decode_tok_per_s": 9.26,
+      "total_ms": 2972,
+      "content_tokens": 8,
+      "data_events": 9,
+      "content": "CCCCCCCC"
+    }
+  ],
+  "summary": {
+    "median_ttft_ms": 2108,
+    "ttft_ms_range": [
+      2067,
+      3988
+    ],
+    "median_decode_tok_per_s": 9.26,
+    "decode_tok_per_s_range": [
+      9.1,
+      9.43
+    ],
+    "median_total_ms": 2972,
+    "total_ms_range": [
+      2915,
+      4867
+    ]
+  },
+  "server_status": {
+    "state": "ready",
+    "uptimeSec": 0.257,
+    "activeModelId": "demo-100m",
+    "models": [
+      {
+        "id": "demo-100m",
+        "source": {
+          "kind": "local",
+          "dir": "/home/hatch/workspace/softwell-machine/demo/models/demo-100m"
+        },
+        "dir": "/home/hatch/workspace/softwell-machine/demo/models/demo-100m",
+        "status": "ready",
+        "vramBytes": 417473018,
+        "requestsServed": 0,
+        "tokensGenerated": 0,
+        "params": 104365056,
+        "weightBytes": 417460224,
+        "numLayers": 12,
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "tokenizerKind": "byte-level",
+        "weightVaddr": 0,
+        "loadedAt": 1795475733243
+      }
+    ],
+    "requests": {
+      "active": 0,
+      "queued": 0,
+      "completed": 0,
+      "rejected": 0,
+      "cancelled": 0
+    },
+    "tokensPerSec": 0,
+    "queueDepth": 0,
+    "vm": {
+      "vram": {
+        "totalBytes": 8589934592,
+        "usedBytes": 1115684864,
+        "freeBytes": 7474249728,
+        "pages": 266,
+        "nodes": 1
+      },
+      "gpu": {
+        "devices": [
+          {
+            "nodeId": "worker-mwtvvk81-izfh9cp4",
+            "device": "cpu",
+            "flopsPerSec": 1609255712.6138985
+          }
+        ],
+        "totalFlopsPerSec": 1609255712.6138985,
+        "kernelsCompleted": 0,
+        "kernelsFailed": 0
+      },
+      "cpu": {
+        "nodes": 1,
+        "totalCores": 4,
+        "queued": 0,
+        "completed": 0,
+        "failed": 0,
+        "nodesReportingCores": 1,
+        "nodesAssumedCores": 0
+      },
+      "ssd": {
+        "objects": 12,
+        "totalBytes": 591585060,
+        "nodes": 1
+      },
+      "nodes": [
+        {
+          "nodeId": "worker-mwtvvk81-izfh9cp4",
+          "device": "cpu",
+          "state": "healthy"
+        }
+      ],
+      "npu": {
+        "devices": [
+          {
+            "nodeId": "worker-mwtvvk81-izfh9cp4",
+            "device": "cpu",
+            "sramBytes": 268435456,
+            "sramUsedBytes": 0
+          }
+        ],
+        "sramCapacityBytes": 268435456,
+        "sramUsedBytes": 0,
+        "sramHits": 0,
+        "sramMisses": 0,
+        "sramSpills": 0,
+        "sramEvictions": 0,
+        "int8Matmuls": 0,
+        "fp8Matmuls": 0,
+        "swMatmuls": 0,
+        "bf16Matmuls": 0,
+        "attentionCalls": 0,
+        "kvQuantizeCalls": 0,
+        "opsCompleted": 0,
+        "opsFailed": 0
+      }
+    },
+    "recentRequests": [],
+    "weights": {
+      "bytesServed": 0
+    }
+  }
+}

@@ -1,0 +1,222 @@
+{
+  "program": "virtual-bandwidth",
+  "kind": "BEFORE baseline",
+  "date": "2026-11-23T23:21:30.060Z",
+  "host": {
+    "loadavg_start": [
+      1.78,
+      1.06,
+      0.45
+    ],
+    "loadavg_mid": [
+      1.78,
+      1.06,
+      0.45
+    ],
+    "loadavg_end": [
+      1.78,
+      1.06,
+      0.45
+    ],
+    "node": "v24.22.1",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "cpu_model": "AMD EPYC 9D25 126-Core Processor"
+  },
+  "definitions": {
+    "fetch": "A weight read the pooled vRAM cache cannot serve: bytes that must cross the bandwidth-limited link (donor/disk -> compute) to satisfy that read in that token. A byte served from vRAM cache moves 0 bytes across the link.",
+    "f": "link bytes per token / working-set bytes per token (W_tok). Baseline = cold routed cache (capacity = hot set only).",
+    "link_on_this_host": "No donor link exists on this host. The in-process engines hold weights in host RAM after one load (loader reads each shard once; bytesReadFromDisk below), so physical link traffic during generation is 0. Per-token link bytes are SIMULATED: the real weight-read trace through VramCacheSimulator."
+  },
+  "models": {
+    "deepseek41-demo": {
+      "dir": "models/deepseek41-demo",
+      "prompt": "Hello",
+      "promptTokens": 6,
+      "maxTokens": 8,
+      "dtype": "float32",
+      "totalParams": 3593290,
+      "totalBytes": 14373160,
+      "loaderBytesReadFromDisk": 14387913,
+      "workingSet": {
+        "prefillBytesPerToken": 2400837.333333333,
+        "decodeBytesPerToken": 3255824,
+        "prefillParamsPerToken": 600209.3333333333,
+        "decodeParamsPerToken": 813956,
+        "prefillBytesPerTokenPerRow": 2378255.9999999995,
+        "prefillBytesPerTokenSpecCount": 2513744,
+        "prefillSpecCountNote": "countDemoParams charges the once-per-chunk weights (compressor + indexer key, 33,872 params) in full per token; the engine charges them once per prefill. Amortised (actual, T=6) prefill is 600,209.33 params/token; per-row (T->inf) is 594,564 params/token; the spec figure 628,436 is the per-token figure only if the once-per-chunk weights were re-read per token, which they are not.",
+        "prefillHotBytesPerToken": 1614405.3333333333,
+        "prefillRoutedBytesPerToken": 786432,
+        "decodeHotBytesPerToken": 2469392,
+        "decodeRoutedBytesPerToken": 786432,
+        "countedFrom": "safetensors header inventory, cross-checked vs countDemoParams (spec) and model.accounting() (runtime) — header == runtime exactly; spec differs on prefill by exactly the once-per-chunk gap, explained above",
+        "prefillLookupBytesPerToken": 128,
+        "decodeKvBytesPerTokenMeasuredRunAvg": 3840,
+        "decodeKvBytesPerTokenSteadyState": 12288
+      },
+      "tokensPerSecond": {
+        "decodeMedian": 758.497662642042,
+        "decodeReps": [
+          {
+            "rep": 1,
+            "ms": 13.86854100000005,
+            "tokPerSec": 576.8451057685139
+          },
+          {
+            "rep": 2,
+            "ms": 9.795706999999993,
+            "tokPerSec": 816.6842883316135
+          },
+          {
+            "rep": 3,
+            "ms": 10.547165000000064,
+            "tokPerSec": 758.497662642042
+          }
+        ],
+        "prefillMsMedian": 6.8259180000000015,
+        "loadMsMedian": 26.617861999999946,
+        "conditions": "in-process, fresh model load per rep, decode only (prefill excluded), FP32 reference path, shared host"
+      },
+      "expertTrace": {
+        "shadowTokensMatchReal": true,
+        "shadowAccountingMatchReal": true,
+        "prefillRoutedExpertUnionSize": 12,
+        "prefillRoutedExpertUniverse": 16,
+        "decodeRoutings": 16
+      },
+      "cacheVsFetch": [
+        {
+          "routedExpertsCachedTotal": 0,
+          "routedExpertsCachedNote": "Total experts in the one pooled LRU (all layers share it). D1's per-layer C is ~2C total here (2 layers live per phase); a partitioned per-layer cache would do slightly better. The 14-token trace is short, so cold-start misses dominate at high capacity.",
+          "routedCapacityBytes": 0,
+          "totalCapacityBytes": 5243232,
+          "f_prefill": 0.32756571596132017,
+          "f_decode": 0.24154622608593093,
+          "f_overall": 0.2721781992590852,
+          "routedHitRate": 0,
+          "linkBytesPerToken_decode": 786432,
+          "cacheBytesPerToken_decode": 2469392,
+          "evictions": 0,
+          "hotSetFits": true
+        },
+        {
+          "routedExpertsCachedTotal": 1,
+          "routedExpertsCachedNote": "Total experts in the one pooled LRU (all layers share it). D1's per-layer C is ~2C total here (2 layers live per phase); a partitioned per-layer cache would do slightly better. The 14-token trace is short, so cold-start misses dominate at high capacity.",
+          "routedCapacityBytes": 196608,
+          "totalCapacityBytes": 5439840,
+          "f_prefill": 0.31391714446293184,
+          "f_decode": 0.24154622608593093,
+          "f_overall": 0.26731787427231585,
+          "routedHitRate": 0.017857142857142856,
+          "linkBytesPerToken_decode": 786432,
+          "cacheBytesPerToken_decode": 2469392,
+          "evictions": 55,
+          "hotSetFits": true
+        },
+        {
+          "routedExpertsCachedTotal": 2,
+          "routedExpertsCachedNote": "Total experts in the one pooled LRU (all layers share it). D1's per-layer C is ~2C total here (2 layers live per phase); a partitioned per-layer cache would do slightly better. The 14-token trace is short, so cold-start misses dominate at high capacity.",
+          "routedCapacityBytes": 393216,
+          "totalCapacityBytes": 5636448,
+          "f_prefill": 0.25932285846937847,
+          "f_decode": 0.24154622608593093,
+          "f_overall": 0.24787657432523832,
+          "routedHitRate": 0.08928571428571429,
+          "linkBytesPerToken_decode": 786432,
+          "cacheBytesPerToken_decode": 2469392,
+          "evictions": 50,
+          "hotSetFits": true
+        },
+        {
+          "routedExpertsCachedTotal": 4,
+          "routedExpertsCachedNote": "Total experts in the one pooled LRU (all layers share it). D1's per-layer C is ~2C total here (2 layers live per phase); a partitioned per-layer cache would do slightly better. The 14-token trace is short, so cold-start misses dominate at high capacity.",
+          "routedCapacityBytes": 786432,
+          "totalCapacityBytes": 6029664,
+          "f_prefill": 0.2047285724758251,
+          "f_decode": 0.1811596695644482,
+          "f_overall": 0.18955267448400578,
+          "routedHitRate": 0.30357142857142855,
+          "linkBytesPerToken_decode": 589824,
+          "cacheBytesPerToken_decode": 2666000,
+          "evictions": 36,
+          "hotSetFits": true
+        },
+        {
+          "routedExpertsCachedTotal": 8,
+          "routedExpertsCachedNote": "Total experts in the one pooled LRU (all layers share it). D1's per-layer C is ~2C total here (2 layers live per phase); a partitioned per-layer cache would do slightly better. The 14-token trace is short, so cold-start misses dominate at high capacity.",
+          "routedCapacityBytes": 1572864,
+          "totalCapacityBytes": 6816096,
+          "f_prefill": 0.16378285798066008,
+          "f_decode": 0.10567647391259478,
+          "f_overall": 0.12636844965600386,
+          "routedHitRate": 0.5357142857142857,
+          "linkBytesPerToken_decode": 344064,
+          "cacheBytesPerToken_decode": 2911760,
+          "evictions": 19,
+          "hotSetFits": true
+        }
+      ],
+      "baseline": {
+        "routedCache": "cold (0 routed experts cached; capacity = hot set only)",
+        "f_prefill": 0.32756571596132017,
+        "f_decode": 0.24154622608593093,
+        "f_overall": 0.2721781992590852,
+        "linkBytesPerToken_decode": 786432,
+        "cacheBytesPerToken_decode": 2469392
+      }
+    },
+    "demo-100m": {
+      "dir": "demo/models/demo-100m",
+      "prompt": "Hello world",
+      "promptTokensAssumed": 18,
+      "promptTokensNote": "Server bench prompt is 'user: Hello world' (chat role prefix) = 17 byte-level tokens + BOS = 18 prefill tokens.",
+      "maxTokens": 8,
+      "dtype": "float32",
+      "totalParams": 104365056,
+      "totalBytes": 417460224,
+      "loaderBytesReadFromDisk": 417473018,
+      "workingSet": {
+        "bytesPerToken": 416403456,
+        "paramsPerToken": 104100864,
+        "hotBytesPerToken": 416403456,
+        "routedBytesPerToken": 0,
+        "countedFrom": "safetensors header inventory (dense model: whole model per token)",
+        "kvBytesPerTokenFormula": "K_tok(S) = 2 * 8 kvHeads * 64 headDim * 4 B * 12 layers * S = 49152 * S bytes",
+        "kvBytesPerTokenAtS18": 884736,
+        "kvBytesPerTokenAtS26": 1277952
+      },
+      "tokensPerSecond": {
+        "decodeMedian": 9.26,
+        "decodeReps": [
+          9.1,
+          9.43,
+          9.26
+        ],
+        "ttftMsMedian": 2108,
+        "source": "bench-vram-weights-vb-baseline.json (existing server bench, 1 worker, HTTP streaming)"
+      },
+      "cacheVsFetch": {
+        "note": "Dense model: no routed part, so f is a placement question, not a mechanism question.",
+        "f_cold_capacity0": 1,
+        "f_resident_capacityPinned": 0,
+        "pinnedBytes": 417460224
+      },
+      "baseline": {
+        "routedCache": "n/a (dense); cold f = 1, resident f = 0",
+        "f_cold": 1,
+        "linkBytesPerToken_cold": 416403456
+      }
+    }
+  },
+  "limits": [
+    "Per-token link bytes are simulated through VramCacheSimulator, not measured on a network: this host has no donor link, and the in-process engines read weights from host RAM after one load (0 link bytes during generation).",
+    "The simulator is a single pooled vRAM with one LRU; it does not model donor placement, latency, prefetch, or admission. A real deployment's f can only beat the simulated f via prefetch; placement can make it worse.",
+    "tok/s is compute-bound JS on a shared host (loadavg varied; see host.loadavg_*), not a bandwidth-bound number — do not compare it against B_agg / W_tok as if the host were link-bound.",
+    "DeepSeek demo numbers are for the 2+2 CED demo model (FP32), not the shipped 40-layer stack; the demo's prefill runs encoder layers only and decode runs decoder layers only (D1's shipped-model figure is 16.79B params/token in both phases).",
+    "demo-100m tok/s is single-worker HTTP streaming through the real server (includes SSE + scheduling overhead), while the DeepSeek number is in-process — the two are not directly comparable.",
+    "demo-100m prompt token count (18) is derived from the chat prompt construction + byte-level tokenizer + BOS, not recorded by the server bench; f is independent of it (dense model).",
+    "DSpark is not in the baseline: plain greedy generation only (DSpark acceptance on random weights is ~0)."
+  ]
+}

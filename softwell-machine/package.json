@@ -19,10 +19,14 @@
     "demo": "node demo/run-demo.ts",
     "make-demo-model": "node demo/make-demo-model.ts",
     "make-demo-model-100m": "node demo/make-demo-model-100m.ts",
+    "make-demo-model-deepseek41": "node src/engine/deepseek41-demo.ts",
     "start": "node src/cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
   },
   "type": "module",
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "dependencies": {
+    "werift": "^0.28.0"
+  }
 }

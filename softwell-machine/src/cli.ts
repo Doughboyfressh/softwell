@@ -92,6 +92,27 @@ export interface CliOptions {
   workers: number;
   port: number;
   apiPort: number;
+  /**
+   * Host the mesh orchestrator binds to. Default "127.0.0.1" (loopback);
+   * opt in to an external address deliberately (docs/HOSTLESS-ENDPOINT.md
+   * §7 step 1). The spawned workers connect to the orchestrator at this
+   * host (127.0.0.1 when the mesh binds 0.0.0.0).
+   */
+  meshHost?: string;
+  /**
+   * Host the serving API binds to. Default "127.0.0.1" (loopback) — the
+   * API used to listen on all interfaces by default; loopback-by-default
+   * is the safe default now that auth exists but is opt-in. Pass
+   * "0.0.0.0" deliberately to listen on all interfaces.
+   */
+  apiHost?: string;
+  /**
+   * Owner Ed25519 public key (base64 of the raw 32-byte key) enabling
+   * signed-request auth on the API (src/api/auth.ts, §4.2). Also read
+   * from SOFTWELL_OWNER_PUBKEY when the flag is absent. Absent = auth
+   * off. The private key never enters the CLI or the server.
+   */
+  ownerPubkey?: string;
   memoryBytes?: number;
   /** Novel engine paths (attention / weights / KV / decoding); all default
    *  to the baseline. Passed to workers (engine modes) and the scheduler
@@ -166,6 +187,28 @@ Usage:
                                         vram = KV pages in pooled vRAM
                                         (replicated, healed on donor loss)
 
+  Bind + auth (docs/HOSTLESS-ENDPOINT.md §7 step 1):
+    --mesh-host <addr>                  mesh orchestrator bind host
+                                        (default 127.0.0.1 — loopback;
+                                        opt in to an external address)
+    --api-host <addr>                   API bind host (default 127.0.0.1;
+                                        pass 0.0.0.0 to listen on all
+                                        interfaces — see the warning below)
+    --owner-pubkey <base64>             owner Ed25519 public key (base64
+                                        of the raw 32-byte key) enabling
+                                        signed-request auth on every /v1/*
+                                        route; also read from
+                                        SOFTWELL_OWNER_PUBKEY. Absent =
+                                        auth off (legacy behaviour).
+                                        The private key never enters the
+                                        CLI or the server.
+    Binding the API to an external address without --owner-pubkey
+    leaves it unauthenticated on the network; the server prints a
+    warning in that case. Later steps make auth mandatory for
+    external binds. softwell models and softwell stop do not sign
+    requests, so against an auth-enabled server they get 401 — use
+    the pidfile path (SIGTERM) to stop such a server.
+
 Defaults: --workers ${DEFAULT_WORKERS}, --port ${DEFAULT_ORCHESTRATOR_PORT}, --api-port ${DEFAULT_API_PORT}.
 The demo model (demo/models/demo-10m) is used for workers when no model is given and it exists; without it workers boot with no model directory and load their stages from vRAM on activation.`);
 }
@@ -191,6 +234,9 @@ export function parseArgs(argv: string[]): CliOptions {
     else if (a === "--workers") opts.workers = Number(argvRest[++i]);
     else if (a === "--port") opts.port = Number(argvRest[++i]);
     else if (a === "--api-port") opts.apiPort = Number(argvRest[++i]);
+    else if (a === "--mesh-host") opts.meshHost = argvRest[++i];
+    else if (a === "--api-host") opts.apiHost = argvRest[++i];
+    else if (a === "--owner-pubkey") opts.ownerPubkey = argvRest[++i];
     else if (a === "--model-dir") opts.modelDir = argvRest[++i];
     else if (a === "--draft-model") opts.draftModelDir = argvRest[++i];
     else if (a === "--memory") opts.memoryBytes = Number(argvRest[++i]);
@@ -205,6 +251,15 @@ export function parseArgs(argv: string[]): CliOptions {
   if (opts.command === "run" || opts.command === "serve") {
     if (rest.length === 0) throw new Error(`softwell ${opts.command} needs a <model> argument`);
     opts.modelRef = rest[0];
+  }
+  // Owner public key: --owner-pubkey wins; SOFTWELL_OWNER_PUBKEY is the
+  // fallback so the key need not appear on the command line.
+  if (
+    opts.ownerPubkey === undefined &&
+    typeof process.env.SOFTWELL_OWNER_PUBKEY === "string" &&
+    process.env.SOFTWELL_OWNER_PUBKEY.length > 0
+  ) {
+    opts.ownerPubkey = process.env.SOFTWELL_OWNER_PUBKEY;
   }
   if (opts.draftModelDir !== undefined && opts.engineOptions.decoding !== "speculative") {
     throw new Error(
@@ -319,6 +374,12 @@ async function waitForWorkers(registry: WorkerRegistry, count: number, timeoutMs
 export interface BootClusterOptions {
   workers: number;
   port: number;
+  /**
+   * Host the mesh orchestrator binds to. Default "127.0.0.1" (loopback);
+   * opt in to an external address deliberately (docs/HOSTLESS-ENDPOINT.md
+   * §7 step 1).
+   */
+  meshHost?: string;
   memoryBytes?: number;
   engineOptions: EngineOptions;
   /** KV cache store for the spawned workers (default "host"). */
@@ -369,8 +430,12 @@ export async function bootCluster(opts: BootClusterOptions): Promise<BootedClust
     getAssignment: (workerId) => registry.getAssignment(workerId),
   };
   const meshServer = createMeshServer(meshHandlers);
-  await new Promise<void>((resolve) => meshServer.listen(opts.port, "127.0.0.1", resolve));
-  const orchestratorUrl = `http://127.0.0.1:${opts.port}`;
+  const meshHost = opts.meshHost ?? "127.0.0.1";
+  await new Promise<void>((resolve) => meshServer.listen(opts.port, meshHost, resolve));
+  // Local workers connect to the orchestrator at the mesh host; a
+  // 0.0.0.0 bind is not a connectable address, so they use loopback.
+  const orchestratorHost = meshHost === "0.0.0.0" ? "127.0.0.1" : meshHost;
+  const orchestratorUrl = `http://${orchestratorHost}:${opts.port}`;
   console.log(`softwell: orchestrator mesh on ${orchestratorUrl}`);
 
   // --- Workers --------------------------------------------------------------
@@ -663,6 +728,7 @@ async function serveCluster(opts: CliOptions, bootModelDir: string | undefined):
   const cluster = await bootCluster({
     workers: opts.workers,
     port: opts.port,
+    meshHost: opts.meshHost,
     memoryBytes: opts.memoryBytes,
     engineOptions: opts.engineOptions,
     kvStore: opts.kvStore,
@@ -716,7 +782,12 @@ async function serveCluster(opts: CliOptions, bootModelDir: string | undefined):
   server = new VirtualServer({
     registry: modelRegistry,
     factory,
-    options: { port: opts.apiPort, engineOptions: opts.engineOptions },
+    options: {
+      port: opts.apiPort,
+      host: opts.apiHost,
+      ownerPublicKey: opts.ownerPubkey,
+      engineOptions: opts.engineOptions,
+    },
     getCluster,
     onShutdown: () => void shutdown(),
   });
@@ -769,8 +840,20 @@ async function serveCluster(opts: CliOptions, bootModelDir: string | undefined):
   writePidfile();
 
   const actualApiPort = server.getApiPort() ?? opts.apiPort;
-  console.log(`softwell: API on http://127.0.0.1:${actualApiPort}  (dashboard at /)`);
-  console.log(`softwell: try: curl -s http://127.0.0.1:${actualApiPort}/v1/models`);
+  const apiHost = server.getApiHost();
+  console.log(`softwell: API on http://${apiHost}:${actualApiPort}  (dashboard at /)`);
+  console.log(`softwell: try: curl -s http://${apiHost}:${actualApiPort}/v1/models`);
+  if (server.isApiAuthEnabled()) {
+    console.log("softwell: API auth: enabled (Ed25519 signed requests on every /v1/* route)");
+  } else {
+    console.log("softwell: API auth: off — requests are unauthenticated");
+    if (apiHost !== "127.0.0.1" && apiHost !== "localhost" && apiHost !== "::1") {
+      console.log(
+        `softwell: WARNING: API bound to ${apiHost} without auth — anyone on the network can use it. ` +
+          "Pass --owner-pubkey (or SOFTWELL_OWNER_PUBKEY) to enable Ed25519 request auth.",
+      );
+    }
+  }
 
   if (bootEntry !== null) {
     console.log(`softwell: serving ${bootEntry.id} — press Ctrl-C to stop`);
@@ -883,8 +966,8 @@ interface ServerStatusResponse {
   }>;
 }
 
-async function runModelsCommand(apiPort: number): Promise<void> {
-  const base = `http://127.0.0.1:${apiPort}`;
+async function runModelsCommand(apiHost: string, apiPort: number): Promise<void> {
+  const base = `http://${apiHost}:${apiPort}`;
   let models: ModelsListResponse;
   try {
     const res = await fetch(`${base}/v1/models`);
@@ -942,7 +1025,7 @@ async function runModelsCommand(apiPort: number): Promise<void> {
   }
 }
 
-async function runStopCommand(apiPort: number): Promise<void> {
+async function runStopCommand(apiHost: string, apiPort: number): Promise<void> {
   const pid = readPidfile();
   if (pid !== null) {
     if (isPidAlive(pid)) {
@@ -974,7 +1057,7 @@ async function runStopCommand(apiPort: number): Promise<void> {
     removePidfile();
   }
   try {
-    const res = await fetch(`http://127.0.0.1:${apiPort}/v1/server/shutdown`, {
+    const res = await fetch(`http://${apiHost}:${apiPort}/v1/server/shutdown`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
@@ -1010,11 +1093,11 @@ async function main(): Promise<void> {
     return;
   }
   if (opts.command === "models") {
-    await runModelsCommand(opts.apiPort);
+    await runModelsCommand(opts.apiHost ?? "127.0.0.1", opts.apiPort);
     return;
   }
   if (opts.command === "stop") {
-    await runStopCommand(opts.apiPort);
+    await runStopCommand(opts.apiHost ?? "127.0.0.1", opts.apiPort);
     return;
   }
   try {

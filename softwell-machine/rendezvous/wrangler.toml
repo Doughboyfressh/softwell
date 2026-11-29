@@ -1,0 +1,28 @@
+# softwell rendezvous — Cloudflare Worker + D1
+# (docs/HOSTLESS-ENDPOINT.md §2, build step 2).
+#
+# Free tier only: Workers Free (100,000 requests/day, 10 ms CPU per
+# invocation, no card) + D1 Free (5M rows read/day, 100,000 rows
+# written/day, 5 GB stored). The write budget is the binding
+# constraint: at 30 s heartbeats the mesh caps at 34 donors
+# (Corollary H1.1). Nothing here uses or needs a paid product.
+#
+# database_id filled in at deploy time (2026-11-23): the live D1
+# database softwell-rendezvous, uuid 8431ba6a-cfe1-42da-81c6-9aa67e7dca54.
+# OWNER_PUBKEY is the owner public key (base64 of the raw 32-byte
+# Ed25519 key, same format as Step 1's --owner-pubkey); set it at
+# deploy time, never commit a value here. It is a public key, not a
+# secret — but no private key ever belongs in this file, the repo, or
+# a test.
+
+name = "softwell-rendezvous"
+main = "src/index.ts"
+compatibility_date = "2026-11-23"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "softwell-rendezvous"
+database_id = "8431ba6a-cfe1-42da-81c6-9aa67e7dca54"
+
+[triggers]
+crons = ["* * * * *"]
