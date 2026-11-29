@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Softwell phone client</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0 auto; max-width: 720px; padding: 16px; line-height: 1.45; }
+  h1 { font-size: 1.4rem; } h2 { font-size: 1.15rem; margin-top: 1.6em; border-top: 1px solid #888; padding-top: 0.6em; }
+  button { font-size: 1rem; padding: 10px 14px; margin: 4px 4px 4px 0; }
+  input, textarea, select { font-size: 1rem; padding: 8px; width: 100%; box-sizing: border-box; margin: 4px 0; }
+  textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; }
+  code, .mono { font-family: ui-monospace, monospace; font-size: 0.85rem; word-break: break-all; }
+  .warn { background: #fff3cd; border: 1px solid #d4a017; padding: 10px; border-radius: 6px; }
+  .ok { color: #0a7a0a; } .bad { color: #b00000; }
+  #log { background: #111; color: #ddd; padding: 10px; border-radius: 6px; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 0.8rem; min-height: 120px; max-height: 320px; overflow-y: auto; }
+  #tokens { font-size: 1.1rem; border: 1px solid #888; border-radius: 6px; padding: 12px; min-height: 60px; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+  td, th { border: 1px solid #888; padding: 6px; text-align: left; word-break: break-all; }
+  .small { font-size: 0.85rem; color: #555; }
+  details { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Softwell phone client</h1>
+<p>The phone joins the donor mesh directly as a light client: it discovers donors
+through the rendezvous, opens a WebRTC data channel to one, and streams tokens back.
+The phone holds no weights and hosts nothing. No app to install — this page <em>is</em>
+the client, using the browser's native <code>RTCPeerConnection</code> and WebCrypto
+Ed25519 (Safari 17+ / iOS 17+).</p>
+
+<p class="warn"><strong>Honest limits.</strong> This page proves the protocol in a real
+browser up to the ICE step, but a live phone test has not run yet: no Safari client has
+opened this channel against a donor, and this host's sandbox blocks the UDP that ICE
+needs, so the data channel cannot open here. What this page <em>does</em> prove in a
+browser: key generation, envelope signing, donor-list verification, and the
+rendezvous signal exchange (offer → answer). See docs/HOSTLESS-ENDPOINT.md §8.</p>
+
+<h2>1. Owner key</h2>
+<p>The owner's Ed25519 keypair. The private key is generated <em>on this phone</em> and
+must live in the phone keychain, biometric-gated (design §4.3). This page can generate
+it and show it to you for copying — it cannot put it in the keychain for you.</p>
+<p>
+  <button id="btn-keygen">Generate owner keypair</button>
+  <button id="btn-export">Show private key (JWK)</button>
+  <button id="btn-save-browser">Save in this browser</button>
+  <button id="btn-load-browser">Load from this browser</button>
+</p>
+<p>Status: <span id="key-status">no key loaded</span></p>
+<p>Owner public key (base64) — the value the rendezvous <code>OWNER_PUBKEY</code> var and
+each donor's <code>--owner-pubkey</code> take:<br>
+<span class="mono" id="owner-pubkey">(none yet)</span>
+<button id="btn-copy-pubkey">Copy</button></p>
+<details><summary>Private key (JWK) — treat like a password</summary>
+<textarea id="owner-jwk" rows="3" readonly placeholder="Generate or import a key first"></textarea>
+<p><button id="btn-import-jwk">Import pasted JWK</button></p>
+</details>
+<p class="warn small">Browser storage (IndexedDB) is a convenience for testing, not the
+keychain: anything stored here is extractable by this page's origin. For the real key,
+copy the JWK into your password manager / keychain note and clear it from this page.</p>
+
+<h2>2. Re-key checklist (docs §2.6)</h2>
+<p>The deployed rendezvous is still keyed to a throwaway test owner key. Until it is
+re-keyed to <em>your</em> key, no real donor can be approved. The steps, in order —
+step 1 is the button above; the rest need you (or the builder, on your word):</p>
+<ol>
+  <li><strong>Generate the real owner keypair on the phone</strong> (§1 above). The private
+  key lives in the phone keychain and nowhere else. Your public key:
+  <span class="mono" id="rekey-pubkey">(generate a key first)</span></li>
+  <li><strong>Set the Worker's owner key.</strong> Update the <code>OWNER_PUBKEY</code> var on
+  the deployed Worker <code>softwell-rendezvous</code> to the public key above and redeploy
+  the Worker from <code>rendezvous/</code>. Verify with <code>GET /healthz</code> (200) and a
+  bad-owner-signature <code>POST /allowlist</code> (401 against the old test key).</li>
+  <li><strong>Approve each donor key under the real owner key.</strong> Paste a donor's
+  public key, sign the approval, and POST it:
+  <input id="approve-donor-pubkey" placeholder="donor public key (base64)">
+  <button id="btn-approve">Sign approval</button>
+  <button id="btn-post-approval">POST approval to rendezvous</button>
+  <br><span class="mono" id="approval-json">(approval appears here)</span></li>
+  <li><strong>Re-key the donors.</strong> Every donor's <code>--owner-pubkey</code>
+  (or <code>SOFTWELL_OWNER_PUBKEY</code>) must be the same real owner public key, or its
+  Step 1 auth gate rejects the phone's envelopes with 401. No grace period on the first
+  re-key: the rendezvous and the donors switch together, and the throwaway test key
+  stops working everywhere at once.</li>
+  <li><strong>Verify end to end.</strong> Use §3 below with the real key: the donor list
+  shows the approved donors as verified, and a generation over the channel (§4) streams
+  tokens.</li>
+</ol>
+
+<h2>3. Discover donors</h2>
+<p>Rendezvous URL:
+<input id="rendezvous-url" value="https://softwell-rendezvous.softwell.workers.dev">
+<button id="btn-discover">Fetch donor list</button></p>
+<p id="discover-status" class="small">Not fetched yet.</p>
+<table id="donor-table" hidden>
+  <thead><tr><th>Donor</th><th>Model</th><th>Hot</th><th>Load</th><th>vRAM GiB</th></tr></thead>
+  <tbody id="donor-rows"></tbody>
+</table>
+<p id="discover-rejected" class="small"></p>
+
+<h2>4. Connect &amp; generate</h2>
+<p>Donor:
+<select id="donor-select"><option value="">(fetch the donor list first, or paste an id below)</option></select>
+<input id="donor-id" placeholder="donor id, e.g. donor-AAAAAAAAAAAA">
+Prompt: <input id="prompt" value="Hello world">
+Max tokens: <input id="max-tokens" value="8" inputmode="numeric">
+<button id="btn-generate">Connect via rendezvous signal &amp; generate</button></p>
+<p id="gen-status" class="small">Idle.</p>
+<div id="tokens"></div>
+
+<h2>Log</h2>
+<pre id="log"></pre>
+<pre id="result" hidden></pre>
+
+<script>
+"use strict";
+/* =====================================================================
+ * Softwell phone client — browser side (docs/HOSTLESS-ENDPOINT.md §3.1).
+ *
+ * Native RTCPeerConnection + WebCrypto Ed25519 only. No werift here:
+ * werift is a Node.js WebRTC stack (its bundle imports node:net,
+ * node:dgram, node:crypto, node:tls — there is no browser socket API
+ * that can do raw UDP), so it cannot run in a browser or Safari at
+ * all. The browser side is native WebRTC by design (§3.1), and this
+ * page is that client.
+ *
+ * Every canonical string below must match the Node/Worker side
+ * byte-for-byte (src/api/auth.ts, src/transport/phone-client.ts,
+ * rendezvous/src/record.ts, rendezvous/src/signal.ts). The self-test
+ * (?selftest=1, and the "Run self-test" path in auto mode) pins them
+ * against the same fixtures the Node tests pin.
+ * ===================================================================== */
+
+const $ = (id) => document.getElementById(id);
+const te = new TextEncoder();
+const td = new TextDecoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(msg) {
+  const el = $("log");
+  el.textContent += `[${new Date().toISOString().slice(11, 19)}] ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+/* --- base64 -------------------------------------------------------- */
+function b64encode(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+function b64decode(input) {
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+function b64urlEncode(bytes) {
+  return b64encode(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function sha256Hex(str) {
+  const hash = await crypto.subtle.digest("SHA-256", te.encode(str));
+  return bytesToHex(new Uint8Array(hash));
+}
+
+/* --- canonical strings (must match Node/Worker byte-for-byte) ------ */
+function canonicalRecordString(f) {
+  return JSON.stringify({
+    donorId: f.donorId,
+    pubkey: f.pubkey,
+    endpoints: { srflx: f.endpoints.srflx, relay: f.endpoints.relay, host: f.endpoints.host },
+    caps: { model: f.caps.model, hotResident: f.caps.hotResident, vramGiB: f.caps.vramGiB, load: f.caps.load, maxSessions: f.caps.maxSessions },
+    relay: { offered: f.relay.offered, maxAllocations: f.relay.maxAllocations, inUse: f.relay.inUse },
+  });
+}
+function allowlistString(pubkey) { return `softwell-allowlist:v1:${pubkey}`; }
+function canonicalSignalString(f) {
+  return JSON.stringify({ to: f.to, from: f.from, kind: f.kind, replyTo: f.replyTo, sdp: f.sdp });
+}
+function canonicalEnvelopeString(f) {
+  return JSON.stringify({
+    method: f.method, path: f.path, bodyHash: f.bodyHash, timestamp: f.timestamp,
+    nonce: f.nonce, sessionId: f.sessionId, seq: f.seq,
+  });
+}
+function donorIdFor(pubkeyBase64) {
+  return `donor-${b64urlEncode(b64decode(pubkeyBase64)).slice(0, 12)}`;
+}
+
+/* --- owner key ------------------------------------------------------ */
+let ownerKey = null; // { publicKey, privateKey, publicKeyBase64 }
+let sessionSeq = 0;
+
+function setKeyStatus(text) { $("key-status").textContent = text; }
+function refreshKeyUI() {
+  if (ownerKey === null) {
+    $("owner-pubkey").textContent = "(none yet)";
+    $("rekey-pubkey").textContent = "(generate a key first)";
+    return;
+  }
+  $("owner-pubkey").textContent = ownerKey.publicKeyBase64;
+  $("rekey-pubkey").textContent = ownerKey.publicKeyBase64;
+}
+async function generateOwnerKey() {
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const raw = await crypto.subtle.exportKey("raw", pair.publicKey);
+  ownerKey = { publicKey: pair.publicKey, privateKey: pair.privateKey, publicKeyBase64: b64encode(new Uint8Array(raw)) };
+  sessionSeq = 0;
+  setKeyStatus("key generated in this page (in memory only — not saved anywhere)");
+  $("owner-jwk").value = "";
+  refreshKeyUI();
+  log(`owner key generated; public key ${ownerKey.publicKeyBase64}`);
+  return ownerKey;
+}
+async function exportPrivateJwk() {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  return JSON.stringify(await crypto.subtle.exportKey("jwk", ownerKey.privateKey));
+}
+async function importOwnerPrivateJwk(jwkJson) {
+  let jwk;
+  try { jwk = JSON.parse(jwkJson); } catch { throw new Error("owner private key is not valid JWK JSON"); }
+  if (typeof jwk !== "object" || jwk === null || jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.d !== "string") {
+    throw new Error("owner private key JWK must be an Ed25519 key with a private component");
+  }
+  const privateKey = await crypto.subtle.importKey("jwk", jwk, "Ed25519", true, ["sign"]);
+  const exported = await crypto.subtle.exportKey("jwk", privateKey);
+  if (typeof exported.x !== "string") throw new Error("owner private key JWK has no public component");
+  const publicKey = await crypto.subtle.importKey(
+    "jwk", { kty: "OKP", crv: "Ed25519", x: exported.x }, "Ed25519", true, ["verify"]);
+  const raw = await crypto.subtle.exportKey("raw", publicKey);
+  ownerKey = { publicKey, privateKey, publicKeyBase64: b64encode(new Uint8Array(raw)) };
+  sessionSeq = 0;
+  setKeyStatus("key imported from pasted JWK");
+  $("owner-jwk").value = "";
+  refreshKeyUI();
+  log(`owner key imported; public key ${ownerKey.publicKeyBase64}`);
+  return ownerKey;
+}
+function openKeyDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("softwell-phone-client", 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore("keys"); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function saveKeyInBrowser() {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  const jwk = await exportPrivateJwk();
+  const db = await openKeyDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("keys", "readwrite");
+    tx.objectStore("keys").put(jwk, "owner-private-jwk");
+    tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  setKeyStatus("key saved in this browser (IndexedDB — convenience only, NOT the keychain)");
+  log("owner private JWK saved in this browser's IndexedDB (testing convenience, not the keychain)");
+}
+async function loadKeyFromBrowser() {
+  const db = await openKeyDb();
+  const jwk = await new Promise((resolve, reject) => {
+    const tx = db.transaction("keys", "readonly");
+    const req = tx.objectStore("keys").get("owner-private-jwk");
+    req.onsuccess = () => resolve(req.result ?? null);
+    req.onerror = () => reject(req.error);
+  });
+  db.close();
+  if (typeof jwk !== "string") throw new Error("no owner key saved in this browser");
+  await importOwnerPrivateJwk(jwk);
+  setKeyStatus("key loaded from this browser (IndexedDB — convenience only, NOT the keychain)");
+}
+
+/* --- verification (mirrors src/transport/phone-client.ts) ---------- */
+async function importVerifyKey(base64) {
+  const raw = b64decode(base64);
+  if (raw.length !== 32) throw new Error("public key must be 32 bytes");
+  return crypto.subtle.importKey("raw", raw, "Ed25519", true, ["verify"]);
+}
+function validateDonorRecordFields(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { donorId, pubkey, endpoints, caps, relay } = value;
+  if (typeof donorId !== "string" || donorId.length === 0) return null;
+  if (typeof pubkey !== "string" || pubkey.length === 0) return null;
+  let pubkeyBytes;
+  try { pubkeyBytes = b64decode(pubkey); } catch { return null; }
+  if (pubkeyBytes.length !== 32) return null;
+  if (donorId !== donorIdFor(pubkey)) return null;
+  if (typeof endpoints !== "object" || endpoints === null ||
+    !Array.isArray(endpoints.srflx) || !Array.isArray(endpoints.relay) || !Array.isArray(endpoints.host)) return null;
+  if (typeof caps !== "object" || caps === null || typeof caps.model !== "string" ||
+    typeof caps.hotResident !== "boolean" || typeof caps.vramGiB !== "number" ||
+    typeof caps.load !== "number" || typeof caps.maxSessions !== "number") return null;
+  if (typeof relay !== "object" || relay === null || typeof relay.offered !== "boolean" ||
+    typeof relay.maxAllocations !== "number" || typeof relay.inUse !== "number") return null;
+  return {
+    donorId, pubkey,
+    endpoints: { srflx: endpoints.srflx, relay: endpoints.relay, host: endpoints.host },
+    caps: { model: caps.model, hotResident: caps.hotResident, vramGiB: caps.vramGiB, load: caps.load, maxSessions: caps.maxSessions },
+    relay: { offered: relay.offered, maxAllocations: relay.maxAllocations, inUse: relay.inUse },
+  };
+}
+async function verifyDonorRecord(record) {
+  const fields = validateDonorRecordFields(record);
+  if (fields === null) return false;
+  if (typeof record.signature !== "string" || record.signature.length === 0) return false;
+  let signature;
+  try { signature = b64decode(record.signature); } catch { return false; }
+  if (signature.length !== 64) return false;
+  try {
+    const publicKey = await importVerifyKey(fields.pubkey);
+    return await crypto.subtle.verify("Ed25519", publicKey, signature, te.encode(canonicalRecordString(fields)));
+  } catch { return false; }
+}
+async function verifyAllowlistEntry(entry, ownerPublicKeyBase64) {
+  let signature;
+  try { signature = b64decode(entry.signature); } catch { return false; }
+  if (signature.length !== 64) return false;
+  try {
+    const ownerPublicKey = await importVerifyKey(ownerPublicKeyBase64);
+    return await crypto.subtle.verify("Ed25519", ownerPublicKey, signature, te.encode(allowlistString(entry.pubkey)));
+  } catch { return false; }
+}
+async function fetchDonorList(rendezvousUrl, ownerPublicKeyBase64, nowMs = Date.now()) {
+  const url = rendezvousUrl.replace(/\/+$/, "") + "/donors";
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`rendezvous GET /donors failed: HTTP ${res.status}`);
+  const body = await res.json();
+  const allowlist = Array.isArray(body.allowlist) ? body.allowlist.filter(
+    (e) => typeof e === "object" && e !== null && typeof e.pubkey === "string" && typeof e.signature === "string") : [];
+  const approvedKeys = new Set();
+  for (const entry of allowlist) {
+    if (await verifyAllowlistEntry(entry, ownerPublicKeyBase64)) approvedKeys.add(entry.pubkey);
+  }
+  const rows = Array.isArray(body.donors) ? body.donors : [];
+  const donors = [];
+  const rejected = [];
+  for (const row of rows) {
+    const donorId = typeof row === "object" && row !== null && typeof row.donorId === "string" ? row.donorId : "(unknown)";
+    if (typeof row.expiresAt !== "number" || row.expiresAt <= nowMs) { rejected.push({ donorId, reason: "record expired" }); continue; }
+    if (!(await verifyDonorRecord(row))) { rejected.push({ donorId, reason: "donor signature verification failed" }); continue; }
+    if (!approvedKeys.has(row.pubkey)) { rejected.push({ donorId, reason: "donor key is not in the owner-signed allowlist" }); continue; }
+    donors.push({ record: row });
+  }
+  donors.sort((a, b) => {
+    if (a.record.caps.hotResident !== b.record.caps.hotResident) return a.record.caps.hotResident ? -1 : 1;
+    return a.record.caps.load - b.record.caps.load;
+  });
+  return { donors, allowlist, rejected, listed: rows.length };
+}
+
+/* --- rendezvous signaling (POST /rendezvous/signal) ---------------- */
+async function signSignalMessage(fields) {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  const sig = await crypto.subtle.sign("Ed25519", ownerKey.privateKey, te.encode(canonicalSignalString(fields)));
+  return b64encode(new Uint8Array(sig));
+}
+async function exchangeOfferViaRendezvous(rendezvousUrl, peerId, myId, offerSdp, timeoutMs = 30_000) {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  const fields = { to: peerId, from: ownerKey.publicKeyBase64, kind: "offer", replyTo: myId, sdp: offerSdp };
+  const signature = await signSignalMessage(fields);
+  const posted = await fetch(rendezvousUrl.replace(/\/+$/, "") + "/rendezvous/signal", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...fields, signature }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!posted.ok) {
+    const detail = await posted.text().catch(() => "");
+    throw new Error(`rendezvous signal post failed: HTTP ${posted.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}`);
+  }
+  const postedBody = await posted.json();
+  log(`signal offer posted (id ${postedBody.id}); polling for the answer…`);
+  const started = Date.now();
+  for (;;) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`rendezvous signal: no answer for session ${myId} within ${timeoutMs} ms`);
+    }
+    const polled = await fetch(
+      `${rendezvousUrl.replace(/\/+$/, "")}/rendezvous/signal?to=${encodeURIComponent(myId)}`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    if (!polled.ok) throw new Error(`rendezvous signal poll failed: HTTP ${polled.status}`);
+    const body = await polled.json();
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    for (const message of messages) {
+      if (message.kind === "answer" && typeof message.sdp === "string" && message.sdp.length > 0) {
+        log(`signal answer received after ${Date.now() - started} ms of polling`);
+        return message.sdp;
+      }
+    }
+    await sleep(1000);
+  }
+}
+
+/* --- signed auth envelope (mirrors src/api/auth.ts) ----------------- */
+async function signEnvelope({ method, path, body, timestamp, nonce, sessionId, seq }) {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  const fields = {
+    method, path, bodyHash: await sha256Hex(body), timestamp, nonce, sessionId, seq,
+  };
+  const sig = await crypto.subtle.sign("Ed25519", ownerKey.privateKey, te.encode(canonicalEnvelopeString(fields)));
+  return { ...fields, signature: b64encode(new Uint8Array(sig)) };
+}
+function encodeEnvelopeHeader(envelope) {
+  return b64encode(te.encode(JSON.stringify(envelope)));
+}
+function newNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return b64encode(bytes);
+}
+
+/* --- data-channel framing (mirrors src/transport/frame.ts) ---------- */
+const FRAME_CHUNK_BYTES = 64 * 1024;
+const FRAME_MAX_MESSAGE_BYTES = 10 * 1024 * 1024;
+function encodeFramedMessage(json) {
+  const payload = te.encode(json);
+  if (payload.length > FRAME_MAX_MESSAGE_BYTES) throw new Error("channel message exceeds the 10 MiB cap");
+  const framed = new Uint8Array(4 + payload.length);
+  new DataView(framed.buffer).setUint32(0, payload.length, false);
+  framed.set(payload, 4);
+  const chunks = [];
+  for (let off = 0; off < framed.length; off += FRAME_CHUNK_BYTES) chunks.push(framed.slice(off, off + FRAME_CHUNK_BYTES));
+  return chunks;
+}
+class FrameReassembler {
+  constructor() { this.buf = new Uint8Array(0); }
+  push(chunk) {
+    const bytes = new Uint8Array(chunk);
+    const merged = new Uint8Array(this.buf.length + bytes.length);
+    merged.set(this.buf);
+    merged.set(bytes, this.buf.length);
+    this.buf = merged;
+    const out = [];
+    for (;;) {
+      if (this.buf.length < 4) return out;
+      const length = new DataView(this.buf.buffer, this.buf.byteOffset, 4).getUint32(0, false);
+      if (length > FRAME_MAX_MESSAGE_BYTES) throw new Error(`channel frame length ${length} exceeds the 10 MiB cap`);
+      if (this.buf.length < 4 + length) return out;
+      out.push(td.decode(this.buf.slice(4, 4 + length)));
+      this.buf = this.buf.slice(4 + length);
+    }
+  }
+}
+function sseDataToTokenText(data) {
+  let parsed;
+  try { parsed = JSON.parse(data); } catch { return null; }
+  const content = parsed?.choices?.[0]?.delta?.content;
+  return typeof content === "string" ? content : null;
+}
+
+/* --- WebRTC helpers (native browser WebRTC) ------------------------- */
+/**
+ * Wait for the first ICE candidate (or gathering-complete, or a
+ * timeout — whichever comes first), then return. The offer is
+ * posted with whatever candidates are in the SDP at that point:
+ * waiting for gathering-complete is wrong here, because in this
+ * sandbox Chrome's gathering never reaches "complete" (it stalls
+ * in "gathering" — the STUN server is unreachable over the blocked
+ * UDP, and the gathering-complete event never fires), and on a
+ * real phone the first host candidate is enough to start the
+ * exchange while later candidates trickle in. A candidate-less
+ * SDP still posts fine; the exchange is proven by the answer
+ * coming back, not by the candidate count.
+ */
+function waitForFirstCandidate(pc, timeoutMs = 10_000) {
+  return new Promise((resolve) => {
+    if (pc.iceGatheringState === "complete") return resolve();
+    const timer = setTimeout(() => { pc.onicecandidate = null; pc.onicegatheringstatechange = null; resolve(); }, timeoutMs);
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate !== null) { clearTimeout(timer); pc.onicecandidate = null; pc.onicegatheringstatechange = null; resolve(); }
+    };
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(timer); pc.onicecandidate = null; pc.onicegatheringstatechange = null; resolve(); }
+    };
+  });
+}
+function waitForChannelOpen(channel, timeoutMs = 30_000) {
+  if (channel.readyState === "open") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`data channel "${channel.label}" did not open within ${timeoutMs} ms (state: ${channel.readyState})`)), timeoutMs);
+    channel.onopen = () => { clearTimeout(timer); resolve(); };
+    channel.onclose = () => { clearTimeout(timer); reject(new Error(`data channel "${channel.label}" closed before opening`)); };
+  });
+}
+
+/**
+ * One generation over the rendezvous signal path. Returns the run
+ * record (timings + tokens); throws on failure. The channel-open
+ * step is the one this host was expected NOT to do (UDP blocked in
+ * the sandbox) — measured 2026-11-29 it opens anyway, because
+ * Chrome gathers an ICE-TCP host candidate and the donor's
+ * loopback TCP transport accepts it. The caller still reports the
+ * channel outcome separately from the signal outcome, because on
+ * a real phone network (or behind a NAT that blocks TCP ICE) the
+ * channel is the step a TURN relay (step 5) is for.
+ */
+async function connectAndGenerate({ rendezvousUrl, donorId, prompt, maxTokens }) {
+  if (ownerKey === null) throw new Error("no owner key loaded");
+  const run = { donorId, prompt, maxTokens, signalPostMs: null, answerWaitMs: null, channelOpenMs: null, channelOpen: false, ttftMs: null, tokens: [], error: null };
+  const sessionId = crypto.randomUUID();
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  const channel = pc.createDataChannel("softwell", { ordered: true });
+  channel.binaryType = "arraybuffer";
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForFirstCandidate(pc);
+    const offerSdp = pc.localDescription.sdp;
+    log(`offer gathered (${offerSdp.length} bytes, ${(offerSdp.match(/^a=candidate:.*$/gm) || []).length} candidates)`);
+    const signalStarted = Date.now();
+    const answerSdp = await exchangeOfferViaRendezvous(rendezvousUrl, donorId, sessionId, offerSdp);
+    run.answerWaitMs = Date.now() - signalStarted;
+    // Record the signal outcome where the auto harness can read it
+    // even if the channel step later fails (on some networks it
+    // will: the signal exchange is the part this proof owns, the
+    // channel is reported below).
+    window.__softwellRun = { ...run };
+    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    const channelStarted = Date.now();
+    await waitForChannelOpen(channel, 30_000);
+    run.channelOpenMs = Date.now() - channelStarted;
+    run.channelOpen = true;
+    log(`data channel open in ${run.channelOpenMs} ms`);
+
+    // One signed streaming request over the channel (Rule 1: same
+    // API, different transport). The donor answers with sse/end
+    // frames; an HTTP-level failure comes back as a response frame.
+    const body = JSON.stringify({
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: maxTokens,
+      temperature: 0,
+      stream: true,
+    });
+    const envelope = await signEnvelope({
+      method: "POST", path: "/v1/chat/completions", body,
+      timestamp: Date.now(), nonce: newNonce(), sessionId, seq: sessionSeq,
+    });
+    sessionSeq += 1;
+    const requestId = crypto.randomUUID();
+    const reassembler = new FrameReassembler();
+    const genStarted = Date.now();
+    let firstTokenAt = null;
+    const streamDone = new Promise((resolve, reject) => {
+      channel.onmessage = (ev) => {
+        let texts;
+        try { texts = reassembler.push(ev.data); } catch (err) { reject(err); return; }
+        for (const text of texts) {
+          let msg;
+          try { msg = JSON.parse(text); } catch { continue; }
+          if (msg.id !== requestId) continue; // late frame for a finished request
+          if (msg.kind === "sse") {
+            if (firstTokenAt === null) firstTokenAt = Date.now();
+            const token = sseDataToTokenText(msg.data);
+            if (token !== null) {
+              run.tokens.push(token);
+              $("tokens").textContent += token;
+            }
+          } else if (msg.kind === "end") {
+            resolve();
+          } else if (msg.kind === "response") {
+            reject(new Error(`donor answered HTTP ${msg.status}: ${String(msg.body).slice(0, 200)}`));
+          } else if (msg.kind === "error") {
+            reject(new Error(`donor error ${msg.status}: ${msg.message}`));
+          }
+        }
+      };
+      channel.onclose = () => reject(new Error("data channel closed mid-request"));
+    });
+    for (const chunk of encodeFramedMessage(JSON.stringify({
+      kind: "request", id: requestId, method: "POST", path: "/v1/chat/completions",
+      headers: { "x-softwell-auth": encodeEnvelopeHeader(envelope) }, body,
+    }))) channel.send(chunk);
+    await streamDone;
+    run.ttftMs = firstTokenAt === null ? null : firstTokenAt - genStarted;
+    log(`streamed ${run.tokens.length} tokens in ${Date.now() - genStarted} ms (TTFT ${run.ttftMs ?? "?"} ms)`);
+    return run;
+  } finally {
+    try { pc.close(); } catch { /* already closed */ }
+  }
+}
+
+/* --- UI wiring ------------------------------------------------------- */
+$("btn-keygen").onclick = async () => {
+  try { await generateOwnerKey(); } catch (err) { log(`keygen failed: ${err.message}`); }
+};
+$("btn-export").onclick = async () => {
+  try { $("owner-jwk").value = await exportPrivateJwk(); log("private JWK shown — copy it into your keychain, then clear this field"); }
+  catch (err) { log(`export failed: ${err.message}`); }
+};
+$("btn-copy-pubkey").onclick = async () => {
+  try { await navigator.clipboard.writeText($("owner-pubkey").textContent); log("public key copied"); }
+  catch { log("copy failed — select the public key text manually"); }
+};
+$("btn-save-browser").onclick = async () => {
+  try { await saveKeyInBrowser(); } catch (err) { log(`save failed: ${err.message}`); }
+};
+$("btn-load-browser").onclick = async () => {
+  try { await loadKeyFromBrowser(); } catch (err) { log(`load failed: ${err.message}`); }
+};
+$("btn-import-jwk").onclick = async () => {
+  try { await importOwnerPrivateJwk($("owner-jwk").value); } catch (err) { log(`import failed: ${err.message}`); }
+};
+let lastApproval = null;
+$("btn-approve").onclick = async () => {
+  try {
+    if (ownerKey === null) throw new Error("generate or import the owner key first");
+    const donorPubkey = $("approve-donor-pubkey").value.trim();
+    if (!donorPubkey) throw new Error("paste a donor public key first");
+    const sig = await crypto.subtle.sign("Ed25519", ownerKey.privateKey, te.encode(allowlistString(donorPubkey)));
+    lastApproval = { pubkey: donorPubkey, signature: b64encode(new Uint8Array(sig)) };
+    $("approval-json").textContent = JSON.stringify(lastApproval);
+    log(`approval signed for donor ${donorIdFor(donorPubkey)}`);
+  } catch (err) { log(`approval failed: ${err.message}`); }
+};
+$("btn-post-approval").onclick = async () => {
+  try {
+    if (lastApproval === null) throw new Error("sign an approval first (§2, step 3)");
+    const url = $("rendezvous-url").value.replace(/\/+$/, "") + "/allowlist";
+    const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(lastApproval) });
+    log(`POST /allowlist → HTTP ${res.status} ${res.ok ? "(donor approved)" : "(rejected — check the owner key)"}`);
+  } catch (err) { log(`POST /allowlist failed: ${err.message}`); }
+};
+let lastDonors = [];
+$("btn-discover").onclick = async () => {
+  try {
+    if (ownerKey === null) throw new Error("generate or import the owner key first (§1)");
+    const url = $("rendezvous-url").value;
+    $("discover-status").textContent = "Fetching…";
+    const result = await fetchDonorList(url, ownerKey.publicKeyBase64);
+    lastDonors = result.donors;
+    $("discover-status").textContent = `Listed ${result.listed}, verified ${result.donors.length}, rejected ${result.rejected.length}.`;
+    $("discover-rejected").textContent = result.rejected.map((r) => `${r.donorId}: ${r.reason}`).join(" | ");
+    const tbody = $("donor-rows");
+    tbody.innerHTML = "";
+    for (const d of result.donors) {
+      const tr = document.createElement("tr");
+      for (const text of [d.record.donorId, d.record.caps.model, String(d.record.caps.hotResident), String(d.record.caps.load), String(d.record.caps.vramGiB)]) {
+        const tdEl = document.createElement("td");
+        tdEl.textContent = text;
+        tr.appendChild(tdEl);
+      }
+      tbody.appendChild(tr);
+    }
+    $("donor-table").hidden = result.donors.length === 0;
+    const select = $("donor-select");
+    select.innerHTML = "";
+    for (const d of result.donors) {
+      const opt = document.createElement("option");
+      opt.value = d.record.donorId;
+      opt.textContent = `${d.record.donorId} (${d.record.caps.model}, load ${d.record.caps.load})`;
+      select.appendChild(opt);
+    }
+    if (result.donors.length > 0) $("donor-id").value = result.donors[0].record.donorId;
+    log(`discovery: ${result.donors.length} verified donor(s), ${result.rejected.length} rejected`);
+  } catch (err) {
+    $("discover-status").textContent = `Discovery failed: ${err.message}`;
+    log(`discovery failed: ${err.message}`);
+  }
+};
+$("btn-generate").onclick = async () => {
+  $("tokens").textContent = "";
+  $("gen-status").textContent = "Connecting…";
+  try {
+    const donorId = $("donor-id").value.trim() || $("donor-select").value;
+    if (!donorId) throw new Error("pick a donor first (§3)");
+    const run = await connectAndGenerate({
+      rendezvousUrl: $("rendezvous-url").value,
+      donorId,
+      prompt: $("prompt").value,
+      maxTokens: Number($("max-tokens").value) || 8,
+    });
+    $("gen-status").textContent = `Done: ${run.tokens.length} tokens, TTFT ${run.ttftMs ?? "?"} ms.`;
+  } catch (err) {
+    $("gen-status").textContent = `Failed: ${err.message}`;
+    log(`generation failed: ${err.message}`);
+  }
+};
+
+/* --- self-test: pinned fixtures, same as the Node tests ------------- */
+async function runSelfTest() {
+  const checks = [];
+  const check = (name, ok, detail = "") => { checks.push({ name, ok, detail }); log(`self-test ${ok ? "PASS" : "FAIL"}: ${name}${detail ? ` (${detail})` : ""}`); };
+  // Canonical record string (same fixture as test/phone-client.test.ts).
+  const recordFields = {
+    donorId: "donor-AAAAAAAAAAAA",
+    pubkey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    endpoints: { srflx: ["1.2.3.4:5000"], relay: [], host: ["192.168.1.2:5000"] },
+    caps: { model: "demo-100m", hotResident: true, vramGiB: 64, load: 0.25, maxSessions: 4 },
+    relay: { offered: false, maxAllocations: 0, inUse: 0 },
+  };
+  check("canonicalRecordString pinned",
+    canonicalRecordString(recordFields) ===
+    '{"donorId":"donor-AAAAAAAAAAAA","pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",' +
+    '"endpoints":{"srflx":["1.2.3.4:5000"],"relay":[],"host":["192.168.1.2:5000"]},' +
+    '"caps":{"model":"demo-100m","hotResident":true,"vramGiB":64,"load":0.25,"maxSessions":4},' +
+    '"relay":{"offered":false,"maxAllocations":0,"inUse":0}}');
+  check("donorIdFor pinned", donorIdFor("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") === "donor-AAAAAAAAAAAA");
+  // Canonical signal string (same fixture as rendezvous/test/signal.test.ts).
+  const signalFields = {
+    to: "donor-AAAAAAAAAAAA",
+    from: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    kind: "offer",
+    replyTo: "phone-session-1",
+    sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+  };
+  check("canonicalSignalString pinned",
+    canonicalSignalString(signalFields) ===
+    '{"to":"donor-AAAAAAAAAAAA","from":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",' +
+    '"kind":"offer","replyTo":"phone-session-1","sdp":"v=0\\r\\no=- 1 1 IN IP4 127.0.0.1\\r\\n"}');
+  // Canonical envelope string (bodyHash is sha256("hello")).
+  const bodyHash = await sha256Hex("hello");
+  check("sha256Hex pinned", bodyHash === "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  check("canonicalEnvelopeString pinned",
+    canonicalEnvelopeString({ method: "POST", path: "/v1/chat/completions", bodyHash, timestamp: 1793000000000, nonce: "AAAAAAAAAAAAAAAAAAAAAA==", sessionId: "selftest", seq: 0 }) ===
+    `{"method":"POST","path":"/v1/chat/completions","bodyHash":"${bodyHash}","timestamp":1793000000000,"nonce":"AAAAAAAAAAAAAAAAAAAAAA==","sessionId":"selftest","seq":0}`);
+  // Ed25519 sign/verify round-trip in this browser.
+  try {
+    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const msg = te.encode("softwell-signal:v1:test");
+    const sig = await crypto.subtle.sign("Ed25519", pair.privateKey, msg);
+    const ok = await crypto.subtle.verify("Ed25519", pair.publicKey, sig, msg);
+    check("Ed25519 generate+sign+verify", ok === true);
+    const raw = await crypto.subtle.exportKey("raw", pair.publicKey);
+    check("Ed25519 public key is 32 bytes", raw.byteLength === 32);
+  } catch (err) {
+    check("Ed25519 generate+sign+verify", false, err.message);
+  }
+  // Framing round-trip, split mid-length-prefix.
+  try {
+    const json = JSON.stringify({ kind: "request", id: "x", method: "POST", path: "/v1/chat/completions", headers: {}, body: "hello" });
+    const chunks = encodeFramedMessage(json);
+    const re = new FrameReassembler();
+    const out = [];
+    const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let off = 0;
+    for (const c of chunks) { all.set(c, off); off += c.length; }
+    out.push(...re.push(all.slice(0, 2))); // split inside the length prefix
+    out.push(...re.push(all.slice(2)));
+    check("framing round-trip (split chunk)", out.length === 1 && out[0] === json);
+  } catch (err) {
+    check("framing round-trip (split chunk)", false, err.message);
+  }
+  // Native WebRTC exists.
+  check("RTCPeerConnection exists", typeof RTCPeerConnection === "function");
+  return checks;
+}
+
+/* --- auto mode (headless proof + manual deep link) ------------------- */
+/* Hash params (secrets stay in the fragment — never sent to the server):
+ *   #auto=1&rendezvous=<url>&ownerPubkey=<b64>&ownerJwk=<jwk-json>
+ *     &donorId=<id>&prompt=<text>&maxTokens=8&selftest=1
+ * With auto=1 the page runs the self-test, discovers, and generates,
+ * then writes the run record into #result and sets the title to
+ * PHONE-PROOF-DONE or PHONE-PROOF-FAIL. The channel-open step is
+ * reported, not fatal: on a host whose sandbox blocks UDP it fails
+ * at ICE, and the proof records that instead of pretending otherwise. */
+async function runAuto() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const result = { selftest: null, discovery: null, signal: null, channelOpen: false, tokens: [], error: null };
+  try {
+    if (params.get("selftest") !== "0") {
+      const checks = await runSelfTest();
+      result.selftest = checks;
+      if (!checks.every((c) => c.ok)) throw new Error("self-test failed");
+    }
+    const rendezvousUrl = params.get("rendezvous") ?? $("rendezvous-url").value;
+    const ownerJwk = params.get("ownerJwk");
+    const ownerPubkey = params.get("ownerPubkey");
+    if (ownerJwk) {
+      await importOwnerPrivateJwk(decodeURIComponent(ownerJwk));
+    } else if (ownerPubkey) {
+      throw new Error("auto mode needs ownerJwk (the private key) to sign — ownerPubkey alone cannot sign");
+    } else {
+      await generateOwnerKey();
+    }
+    const donorId = params.get("donorId");
+    if (!donorId) throw new Error("auto mode needs donorId");
+    // Discovery first (proves list verification in the browser).
+    const list = await fetchDonorList(rendezvousUrl, ownerKey.publicKeyBase64);
+    result.discovery = { listed: list.listed, verified: list.donors.length, rejected: list.rejected.length };
+    log(`auto discovery: listed ${list.listed}, verified ${list.donors.length}, rejected ${list.rejected.length}`);
+    if (!list.donors.some((d) => d.record.donorId === donorId)) {
+      throw new Error(`donor ${donorId} not in the verified list`);
+    }
+    const run = await connectAndGenerate({
+      rendezvousUrl,
+      donorId,
+      prompt: params.get("prompt") ?? "Hello world",
+      maxTokens: Number(params.get("maxTokens") ?? "8"),
+    });
+    result.signal = { answerWaitMs: run.answerWaitMs };
+    result.channelOpen = run.channelOpen;
+    result.channelOpenMs = run.channelOpenMs;
+    result.ttftMs = run.ttftMs;
+    result.tokens = run.tokens;
+    document.title = "PHONE-PROOF-DONE";
+  } catch (err) {
+    result.error = err instanceof Error ? err.message : String(err);
+    // The signal exchange may have succeeded before the channel
+    // step failed: keep that evidence in the result instead of
+    // dropping it with the exception.
+    const partial = window.__softwellRun;
+    if (partial && typeof partial.answerWaitMs === "number") {
+      result.signal = { answerWaitMs: partial.answerWaitMs };
+    }
+    result.channelOpen = false;
+    // Title carries the verdict: a run that proved everything up
+    // to ICE but could not open the channel (this host's UDP block)
+    // is SIGNAL-ONLY, not a page failure.
+    document.title = result.signal !== null ? "PHONE-PROOF-SIGNAL-ONLY" : "PHONE-PROOF-FAIL";
+    log(`auto failed: ${result.error}`);
+  }
+  $("result").textContent = JSON.stringify(result);
+  $("result").hidden = false;
+}
+if (new URLSearchParams(location.hash.slice(1)).get("auto") === "1") {
+  runAuto();
+}
+</script>
+</body>
+</html>
