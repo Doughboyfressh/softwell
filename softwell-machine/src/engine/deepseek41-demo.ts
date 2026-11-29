@@ -254,6 +254,34 @@ export function countDemoParams(cfg: Deepseek41Config): {
   dsparkParams: number;
   prefillParamsPerToken: number;
   decodeParamsPerToken: number;
+  /**
+   * Single-stack (§7) schedule working sets — all backbone layers run
+   * every token in both phases (deepseek41.ts prefillStack /
+   * decodeStepStack). The indexer-key weights (k_proj + k_norm) are
+   * NOT in the per-token figures: they are charged once per completed
+   * compressed group, on kv_source layers only (see stackLayers).
+   */
+  stackPrefillPerToken: number;
+  /** Compressor weights, charged once per prefill per kv_source layer. */
+  stackPrefillOnce: number;
+  /** Per decode token, excluding group completions (lm_head included). */
+  stackDecodePerTokenBase: number;
+  /**
+   * Per-layer stack breakdown: perToken is the layer's per-token
+   * working set (query parts of the indexer only — k_proj/k_norm
+   * excluded); compressorOnce is the layer's compressor weights,
+   * charged once per prefill (0 when the layer is not a kv_source);
+   * keyPerGroup is the indexer-key weights charged per completed
+   * compressed group (0 unless the layer is a kv_source AND an index
+   * source); ratio is the layer's compress_ratio.
+   */
+  stackLayers: Array<{
+    layer: number;
+    perToken: number;
+    compressorOnce: number;
+    keyPerGroup: number;
+    ratio: number;
+  }>;
 } {
   const H = cfg.hiddenSize;
   const V = cfg.vocabSize;
@@ -305,6 +333,31 @@ export function countDemoParams(cfg: Deepseek41Config): {
   const perEncoderLayer = (li: number): number => perLayer(li, perLayerWorkingBase);
   const perDecoderLayer = (li: number): number =>
     perLayer(li, perLayerWorkingBase) - (cfg.indexSourceLayerIds.includes(li) ? indexerKey : 0);
+  // Single-stack (§7) per-layer working set: the indexer contributes
+  // only its query part (q_b + weights_proj) per token; the key part
+  // (k_proj + k_norm) is charged once per completed group, on
+  // kv_source layers only (a non-kv index source never reads it).
+  const indexerQuery = indexer - indexerKey;
+  const perLayerStack = (li: number): number =>
+    perLayerWorkingBase +
+    (cfg.kvSourceLayerIds.includes(li) ? compressor(cfg.compressRatios[li] as number) : 0) +
+    (cfg.indexSourceLayerIds.includes(li) ? indexerQuery : 0) +
+    (cfg.engramLayerIds.includes(li) ? engramModule : 0);
+  const nBackbone = cfg.numEncoderLayers + cfg.numDecoderLayers;
+  const stackLayers = Array.from({ length: nBackbone }, (_, li) => ({
+    layer: li,
+    perToken: perLayerStack(li),
+    compressorOnce: cfg.kvSourceLayerIds.includes(li)
+      ? compressor(cfg.compressRatios[li] as number)
+      : 0,
+    keyPerGroup:
+      cfg.kvSourceLayerIds.includes(li) && cfg.indexSourceLayerIds.includes(li) ? indexerKey : 0,
+    ratio: cfg.compressRatios[li] as number,
+  }));
+  const stackPrefillPerToken =
+    H + stackLayers.reduce((a, l) => a + l.perToken, 0);
+  const stackPrefillOnce = stackLayers.reduce((a, l) => a + l.compressorOnce, 0);
+  const stackDecodePerTokenBase = stackPrefillPerToken + V * H + H; // + lm_head + final norm
   const embedParams = V * H;
   const lmHeadParams = V * H;
   // DSpark stage: a full layer (no compressor/indexer) + main_proj +
@@ -343,6 +396,10 @@ export function countDemoParams(cfg: Deepseek41Config): {
     dsparkParams,
     prefillParamsPerToken: encPerToken,
     decodeParamsPerToken: decPerToken,
+    stackPrefillPerToken,
+    stackPrefillOnce,
+    stackDecodePerTokenBase,
+    stackLayers,
   };
 }
 

@@ -1,0 +1,138 @@
+{
+  "program": "Program C: expert cache in the DeepSeek serving fetch path (V4+V7)",
+  "model": "deepseek41-demo (3,593,290 params, random weights — MECHANISM measurement, NOT a real-model prediction)",
+  "schedule": "§7 single-stack (all 4 backbone layers per token) + DSpark drafting, via Deepseek41Scheduler",
+  "prompt": "The capital of France is Paris.",
+  "promptLen": 32,
+  "decodeTokens": 64,
+  "loadMs": 41.22740999999999,
+  "loadAvg": [
+    0.96,
+    0.73,
+    1.03
+  ],
+  "expertBytes": 196608,
+  "decodeWorkingSetBytesPerBackboneStep": 5766464,
+  "beforeAfter": {
+    "Coff": {
+      "tokPerSec": 193.89385297378743,
+      "tokPerSecReps": [
+        156.28876808521423,
+        193.89385297378743,
+        243.31025672410325
+      ],
+      "tokens": 64,
+      "totalFetchBytes": null,
+      "totalBytesPerToken": null,
+      "prefillFetchBytes": null,
+      "decodeFetchBytes": null,
+      "decodeBytesPerToken": null,
+      "fVsSingleStep": null,
+      "hits": 0,
+      "misses": 0,
+      "evictions": 0,
+      "residentExperts": 0,
+      "tokenIdentity": true
+    },
+    "C0": {
+      "tokPerSec": 243.50067775369874,
+      "tokPerSecReps": [
+        236.07293702084925,
+        246.26843485658486,
+        243.50067775369874
+      ],
+      "tokens": 64,
+      "totalFetchBytes": 175374336,
+      "totalBytesPerToken": 2740224,
+      "prefillFetchBytes": 50331648,
+      "decodeFetchBytes": 125042688,
+      "decodeBytesPerToken": 1953792,
+      "fVsSingleStep": 0.3388197689259831,
+      "hits": 0,
+      "misses": 892,
+      "evictions": 0,
+      "residentExperts": 0,
+      "tokenIdentity": true
+    },
+    "C1": {
+      "tokPerSec": 244.51913977769286,
+      "tokPerSecReps": [
+        246.5601383812615,
+        242.46384301508763,
+        244.51913977769286
+      ],
+      "tokens": 64,
+      "totalFetchBytes": 162201600,
+      "totalBytesPerToken": 2534400,
+      "prefillFetchBytes": 46792704,
+      "decodeFetchBytes": 115408896,
+      "decodeBytesPerToken": 1803264,
+      "fVsSingleStep": 0.31271573012508186,
+      "hits": 67,
+      "misses": 825,
+      "evictions": 820,
+      "residentExperts": 5,
+      "tokenIdentity": true
+    },
+    "C2": {
+      "tokPerSec": 245.67112129827376,
+      "tokPerSecReps": [
+        246.08483544766543,
+        241.42564104401853,
+        245.67112129827376
+      ],
+      "tokens": 64,
+      "totalFetchBytes": 109903872,
+      "totalBytesPerToken": 1717248,
+      "prefillFetchBytes": 36962304,
+      "decodeFetchBytes": 72941568,
+      "decodeBytesPerToken": 1139712,
+      "fVsSingleStep": 0.19764486520682345,
+      "hits": 333,
+      "misses": 559,
+      "evictions": 549,
+      "residentExperts": 10,
+      "tokenIdentity": true
+    },
+    "C4": {
+      "tokPerSec": 242.7038851051944,
+      "tokPerSecReps": [
+        242.7038851051944,
+        245.2854836543954,
+        209.778593117243
+      ],
+      "tokens": 64,
+      "totalFetchBytes": 53870592,
+      "totalBytesPerToken": 841728,
+      "prefillFetchBytes": 18677760,
+      "decodeFetchBytes": 35192832,
+      "decodeBytesPerToken": 549888,
+      "fVsSingleStep": 0.09535965194614932,
+      "hits": 618,
+      "misses": 274,
+      "evictions": 254,
+      "residentExperts": 20,
+      "tokenIdentity": true
+    },
+    "C8": {
+      "tokPerSec": 243.3037079135332,
+      "tokPerSecReps": [
+        246.5595684584989,
+        240.13525948676582,
+        243.3037079135332
+      ],
+      "tokens": 64,
+      "totalFetchBytes": 7864320,
+      "totalBytesPerToken": 122880,
+      "prefillFetchBytes": 6291456,
+      "decodeFetchBytes": 1572864,
+      "decodeBytesPerToken": 24576,
+      "fVsSingleStep": 0.004261883885861423,
+      "hits": 852,
+      "misses": 40,
+      "evictions": 0,
+      "residentExperts": 40,
+      "tokenIdentity": true
+    }
+  }
+}

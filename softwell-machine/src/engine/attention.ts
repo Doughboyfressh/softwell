@@ -355,6 +355,141 @@ export function groupedQueryAttention(
   return out;
 }
 
+/**
+ * One contiguous run of K/V rows for groupedQueryAttentionSegments:
+ * `keys`/`values` are [length, numKvHeads, headDim] row-major, `start`
+ * is the absolute position of the first row. Segments must cover a
+ * contiguous prefix starting at 0, in order — that is exactly what
+ * PagedKVCache.readAppend returns.
+ */
+export interface KvSegmentInput {
+  keys: Float32Array;
+  values: Float32Array;
+  start: number;
+  length: number;
+}
+
+/**
+ * Grouped-query attention for a single query token over SEGMENTED K/V —
+ * the zero-copy decode path (Program D). Same numerics as
+ * groupedQueryAttention, but K/V arrive as a list of contiguous runs
+ * (views into the cache's block storage) instead of one concatenated
+ * buffer, so the caller never copies the prefix to attend over it.
+ *
+ * Arithmetic is identical to groupedQueryAttention: scores are computed
+ * in ascending position order with the same 4-way unrolled dots, the
+ * softmax runs over the same scores in the same order, and the weighted
+ * V sum accumulates in the same order — outputs are bit-identical
+ * (pinned in test/zero-copy-attention.test.ts). The only difference is
+ * where each row is read from: segment-local offset instead of a
+ * position in one flat array.
+ *
+ * Causal masking uses options.kvPositions indexed by prefix order (the
+ * running position counter), exactly as in groupedQueryAttention; for
+ * the readAppend prefix [0..pos] the running counter IS the position.
+ */
+export function groupedQueryAttentionSegments(
+  q: Float32Array,
+  segments: KvSegmentInput[],
+  numHeads: number,
+  numKvHeads: number,
+  headDim: number,
+  options: GroupedQueryAttentionOptions = {},
+): Float32Array {
+  if (segments.length === 0) {
+    throw new Error("groupedQueryAttentionSegments: no segments");
+  }
+  if (segments[0].start !== 0) {
+    throw new Error(
+      `groupedQueryAttentionSegments: segments must start at 0, got start ${segments[0].start}`,
+    );
+  }
+  let kvLen = 0;
+  let expect = 0;
+  for (const s of segments) {
+    if (s.start !== expect) {
+      throw new Error(
+        `groupedQueryAttentionSegments: segments must be contiguous from 0, ` +
+          `segment starts at ${s.start} but the prefix so far covers ${expect} rows`,
+      );
+    }
+    if (s.length <= 0) {
+      throw new Error(`groupedQueryAttentionSegments: segment length must be positive, got ${s.length}`);
+    }
+    if (s.keys.length !== s.length * numKvHeads * headDim || s.values.length !== s.length * numKvHeads * headDim) {
+      throw new Error(
+        `groupedQueryAttentionSegments: segment of length ${s.length} has keys ${s.keys.length} / values ${s.values.length}, ` +
+          `expected ${s.length * numKvHeads * headDim}`,
+      );
+    }
+    expect += s.length;
+    kvLen += s.length;
+  }
+  if (q.length !== numHeads * headDim) {
+    throw new Error(`groupedQueryAttentionSegments: q length ${q.length}, expected ${numHeads * headDim}`);
+  }
+  if (numHeads % numKvHeads !== 0) {
+    throw new Error(`groupedQueryAttentionSegments: numHeads ${numHeads} not divisible by numKvHeads ${numKvHeads}`);
+  }
+  const groupSize = numHeads / numKvHeads;
+  const scale = options.scale ?? 1 / Math.sqrt(headDim);
+  const causal = options.causal ?? true;
+  const out = new Float32Array(numHeads * headDim);
+  const scores = new Float32Array(kvLen);
+
+  for (let h = 0; h < numHeads; h++) {
+    const kvHead = Math.floor(h / groupSize);
+    const qOff = h * headDim;
+    // Scores over KV positions, in ascending position order.
+    let max = -Infinity;
+    let t = 0;
+    for (const seg of segments) {
+      for (let j = 0; j < seg.length; j++, t++) {
+        if (causal && options.kvPositions && options.queryPosition !== undefined) {
+          if (options.kvPositions[t] > options.queryPosition) {
+            scores[t] = -Infinity;
+            continue;
+          }
+        }
+        const kOff = (j * numKvHeads + kvHead) * headDim;
+        let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        let d = 0;
+        const lim = headDim - (headDim % 4);
+        for (; d < lim; d += 4) {
+          s0 += q[qOff + d] * seg.keys[kOff + d];
+          s1 += q[qOff + d + 1] * seg.keys[kOff + d + 1];
+          s2 += q[qOff + d + 2] * seg.keys[kOff + d + 2];
+          s3 += q[qOff + d + 3] * seg.keys[kOff + d + 3];
+        }
+        let dot = (s0 + s1) + (s2 + s3);
+        for (; d < headDim; d++) dot += q[qOff + d] * seg.keys[kOff + d];
+        scores[t] = dot * scale;
+        if (scores[t] > max) max = scores[t];
+      }
+    }
+    if (max === -Infinity) continue; // fully masked: leave zeros
+    // Stable softmax in place, then weighted sum of V.
+    let sum = 0;
+    for (let i = 0; i < kvLen; i++) {
+      scores[i] = scores[i] === -Infinity ? 0 : Math.exp(scores[i] - max);
+      sum += scores[i];
+    }
+    const oOff = h * headDim;
+    if (sum === 0) continue;
+    const inv = 1 / sum;
+    t = 0;
+    for (const seg of segments) {
+      for (let j = 0; j < seg.length; j++, t++) {
+        const w = scores[t] * inv;
+        if (w === 0) continue;
+        const vOff = (j * numKvHeads + kvHead) * headDim;
+        for (let d = 0; d < headDim; d++) out[oOff + d] += w * seg.values[vOff + d];
+      }
+    }
+  }
+  return out;
+}
+
 /** SiLU (sigmoid linear unit): x * sigmoid(x). */
 export function silu(x: number): number {
   return x / (1 + Math.exp(-x));
@@ -463,6 +598,7 @@ export const CpuKernels = {
   softmax,
   swiglu,
   groupedQueryAttention,
+  groupedQueryAttentionSegments,
   moeForward,
   // Extras the reference backend also relies on:
   applyRope,

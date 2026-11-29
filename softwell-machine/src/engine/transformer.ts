@@ -29,6 +29,7 @@ import { resolveEngineOptions } from "./options.ts";
 import {
   applyRope,
   groupedQueryAttention,
+  groupedQueryAttentionSegments,
   matmulTransposeB,
   moeForward,
   rmsNorm,
@@ -835,27 +836,53 @@ export class TransformerStageExecutor implements StageExecutor {
       await this.attendPrefillNovel(q, k, v, layer, layerIdx, ctx, order, attnOut);
     } else {
       // GQA attention, one row at a time (per-sequence order).
+      // Zero-copy decode (Program D): when the cache implements
+      // readAppend and the exact fp32 path is active, the prefix is read
+      // in place from the cache's blocks — no per-token prefix copy.
+      // Landmark/sparse attention and quantized KV still need the full
+      // concatenated arrays, so they stay on the append + read path.
+      const useZeroCopy =
+        ctx.cache.readAppend !== undefined &&
+        this.engineOptions.attention === "exact" &&
+        this.engineOptions.kvFormat === "fp32";
+      // Narrowed once here (a property check does not narrow across awaits),
+      // and bound: readAppend is a prototype method on the cache, so calling
+      // a detached reference would lose `this`.
+      const readAppend = ctx.cache.readAppend?.bind(ctx.cache);
       for (const r of order) {
         const seqId = ctx.seqIds[r] as string;
         const pos = ctx.positions[r] as number;
-        // The caller supplies absolute positions; the cache holds everything
-        // appended in earlier forwards plus this forward's earlier rows.
-        // We read the full prefix [0..pos] for this sequence.
-        const prefix: number[] = [];
-        for (let p = 0; p <= pos; p++) prefix.push(p);
 
         // RoPE on this row's q/k (in place, on the row slices).
         const qRow = q.subarray(r * qDim, (r + 1) * qDim);
         const kRow = k.subarray(r * kvDim, (r + 1) * kvDim);
         applyRope(qRow, kRow, [pos], numHeads, headDim, cfg.ropeTheta, numKvHeads);
+        const vRow = v.subarray(r * kvDim, (r + 1) * kvDim);
 
-        // Append this row's K/V to the cache, then read the prefix back.
+        // Append this row's K/V to the cache, then attend over the prefix.
         this.noteAppend(seqId, layerIdx, pos);
-        await ctx.cache.append(seqId, layerIdx, pos, kRow, v.subarray(r * kvDim, (r + 1) * kvDim));
-        this.noteAppendedKv(seqId, layerIdx, pos, kRow, v.subarray(r * kvDim, (r + 1) * kvDim));
-        const { keys, values } = await ctx.cache.read(seqId, layerIdx, prefix);
-
-        const headOut = this.attendRow(qRow, keys, values, seqId, layerIdx, pos, prefix);
+        let headOut: Float32Array;
+        if (useZeroCopy && readAppend !== undefined) {
+          // readAppend appends the row and returns the prefix [0..pos]
+          // as views into block storage; the segments cover exactly the
+          // prefix, so no kvPositions mask is needed (all positions <= pos).
+          const segments = await readAppend(seqId, layerIdx, pos, kRow, vRow);
+          this.noteAppendedKv(seqId, layerIdx, pos, kRow, vRow);
+          headOut = groupedQueryAttentionSegments(qRow, segments, numHeads, numKvHeads, headDim, {
+            causal: true,
+            queryPosition: pos,
+          });
+        } else {
+          // The caller supplies absolute positions; the cache holds
+          // everything appended in earlier forwards plus this forward's
+          // earlier rows. We read the full prefix [0..pos] for this sequence.
+          const prefix: number[] = [];
+          for (let p = 0; p <= pos; p++) prefix.push(p);
+          await ctx.cache.append(seqId, layerIdx, pos, kRow, vRow);
+          this.noteAppendedKv(seqId, layerIdx, pos, kRow, vRow);
+          const { keys, values } = await ctx.cache.read(seqId, layerIdx, prefix);
+          headOut = this.attendRow(qRow, keys, values, seqId, layerIdx, pos, prefix);
+        }
         const projected =
           packed !== undefined
             ? matmulPackedBT(headOut, 1, hidden, packed.oProj)

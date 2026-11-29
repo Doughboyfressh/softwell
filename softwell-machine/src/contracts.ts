@@ -303,6 +303,28 @@ export interface PagedKVCache {
   append(seqId: string, layer: number, position: number, key: Float32Array, value: Float32Array): Promise<void>;
   /** Concatenated K and V for `positions` (in order) for one layer. */
   read(seqId: string, layer: number, positions: number[]): Promise<{ keys: Float32Array; values: Float32Array }>;
+  /**
+   * Optional zero-copy decode path (Program D): append one K/V row at
+   * `position`, then return the full prefix [0..position] for that layer
+   * as segments — views into the cache's own storage, no copy. See
+   * KvSegment. A cache that does not implement it (e.g. the vRAM cache,
+   * whose prefix lives on remote donors) leaves this undefined and the
+   * engine falls back to append + read.
+   *
+   * The prefix must be dense: positions [0..position] must all have been
+   * appended (in any order — overwrites are fine). A gap throws instead
+   * of handing back zero rows. The returned views are valid only until
+   * the next append/free for this sequence/layer: a later append writes
+   * into the same block storage, and a free may hand the blocks to
+   * another sequence. Consume them before the next cache call.
+   */
+  readAppend?(
+    seqId: string,
+    layer: number,
+    position: number,
+    key: Float32Array,
+    value: Float32Array,
+  ): Promise<KvSegment[]>;
   free(seqId: string): Promise<void>;
   /**
    * Release everything this cache holds — all sequences, all layers.
@@ -322,6 +344,21 @@ export interface PagedKVCache {
 // ---------------------------------------------------------------------------
 // Worker mesh — capabilities, registration, heartbeat, fault detection
 // ---------------------------------------------------------------------------
+
+/**
+ * One contiguous run of K/V rows returned by PagedKVCache.readAppend.
+ * `keys`/`values` are [length, kvDim] row-major VIEWS into the cache's
+ * own block storage — not copies. `start` is the absolute position of
+ * the first row; segments for one prefix are contiguous and in order
+ * (segment i+1 starts where segment i ends). Valid only until the next
+ * append/free for this sequence/layer (see readAppend).
+ */
+export interface KvSegment {
+  keys: Float32Array;
+  values: Float32Array;
+  start: number;
+  length: number;
+}
 
 export type WorkerRole = "prefill" | "decode" | "mixed";
 export type WorkerDevice = "cpu" | "cuda" | "metal" | "rocm";

@@ -1,11 +1,14 @@
 # Adding your computer as a softwell donor
 
-Status (2026-11-22): **the code side is done, the live join is NOT done.**
+Status (2026-11-22, prep updated 2026-11-29): **the code side is done, the live join is NOT done.**
 A worker can now boot with no model directory at all and load its stage
 from staged vRAM weights — proven in `test/donor-boot.test.ts` (2/2).
-No real remote worker has joined yet. This procedure is **held until
-you are at your computer**; do not treat the donor as working until a
-remote worker has actually registered and served tokens.
+No real remote worker has joined yet. The prep hold is lifted
+(2026-11-29: the user said the work must not wait on him being at his
+computer — the `--mesh-host` bind is verified live, blocker 1 below);
+the join itself still needs the steps in §1–§3 run on his computer,
+which is where the donor runs. Do not treat the donor as working until
+a remote worker has actually registered and served tokens.
 
 Free only: everything below is free — Node.js, git, Tailscale personal
 use, no paid hosting anywhere. Your computer needs no model download
@@ -38,11 +41,20 @@ come from the orchestrator's pooled vRAM over the mesh.
 
 ## Before the join: blockers that must be cleared first
 
-1. **The orchestrator's mesh port only listens on loopback.**
-   `bootCluster` binds the mesh server to `127.0.0.1`
-   (`src/cli.ts`). A remote worker cannot register until the
-   follow-up binds it to the tailnet address (or all interfaces).
-   Do not attempt the live join until that fix is in.
+1. **The orchestrator's mesh port only listens on loopback — CLEARED 2026-11-29.**
+   Step 1 added `--mesh-host` (`src/cli.ts:237`, `bootCluster` binds
+   `meshServer.listen(port, meshHost)`, default still `127.0.0.1`).
+   Verified live 2026-11-29: the mesh server bound to `0.0.0.0`
+   (Node reports `0.0.0.0`, `ss` shows `0.0.0.0:18523 LISTEN`) and a
+   TCP connect to this host's non-loopback address `198.19.0.2`
+   succeeded. Caveat, sandbox-only: HTTP `fetch` from this VM to a
+   non-loopback address is blocked by the sandbox's egress controls
+   (direct TCP was also intermittently gated), so a full HTTP
+   register over the non-loopback address could not be demonstrated
+   from here — that is a property of this sandbox, not of softwell.
+   `MeshClient` uses `fetch`, which on the user's computer (no
+   sandbox proxy vars) goes direct; the join-time check is a real
+   register from the donor over the tailnet (blocker 3).
 2. **This VM is not on your Tailscale network right now.**
    `tailscale status` reports `Not connected`. Joining needs your
    approval of the link `tailscale up` prints — that is a join-time
