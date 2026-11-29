@@ -24,5 +24,8 @@
     "test": "node --test test/*.test.ts"
   },
   "type": "module",
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "dependencies": {
+    "werift": "^0.28.0"
+  }
 }

@@ -66,6 +66,16 @@ import {
   sseEncode,
   type CompletionRequest,
 } from "./openai.ts";
+import {
+  AUTH_HEADER,
+  createAuthVerifier,
+  parseEnvelopeHeader,
+  sha256Hex,
+  type AuthVerifier,
+} from "./auth.ts";
+
+/** Default API bind host: loopback. External binds are opt-in (§7 step 1). */
+export const DEFAULT_API_HOST = "127.0.0.1";
 
 export interface SoftwellServerDeps {
   // Legacy fixed-context form (kept: test/api.test.ts uses it):
@@ -74,6 +84,24 @@ export interface SoftwellServerDeps {
   modelId?: string;
   getCluster: () => ClusterSnapshot;
   port?: number;
+  /**
+   * Host the API binds to. Default "127.0.0.1" (loopback) — external
+   * binds are opt-in (docs/HOSTLESS-ENDPOINT.md §7 step 1). Today the
+   * server listened on all interfaces by default; loopback-by-default
+   * is the safe default now that auth exists but is opt-in: an
+   * unauthenticated API must not be reachable from the network by
+   * accident. Pass "0.0.0.0" deliberately to listen on all interfaces.
+   */
+  host?: string;
+  /**
+   * Owner Ed25519 public key (base64 of the raw 32-byte key) enabling
+   * signed-request auth (src/api/auth.ts, §4.2). Absent = auth off and
+   * every route behaves exactly as before. When present, every /v1/*
+   * request must carry a valid signed envelope (header
+   * "x-softwell-auth"); /healthz, /readyz, and the dashboard stay
+   * open (liveness + local UI). Later steps make auth mandatory.
+   */
+  ownerPublicKey?: string;
   // Resolver form (preferred; when `serving` is present it wins):
   serving?: ServingResolver;
   admission?: AdmissionControl;
@@ -242,6 +270,9 @@ export class SoftwellServer {
   private modelId?: string;
   private getCluster: () => ClusterSnapshot;
   private port: number;
+  private host: string;
+  /** Set when an owner public key is configured; absent = auth off. */
+  private auth: AuthVerifier | undefined;
   private serving?: ServingResolver;
   private admission?: AdmissionControl;
   private onShutdown?: () => void | Promise<void>;
@@ -254,10 +285,30 @@ export class SoftwellServer {
     this.modelId = deps.modelId;
     this.getCluster = deps.getCluster;
     this.port = deps.port ?? 0;
+    this.host = deps.host ?? DEFAULT_API_HOST;
+    // A malformed key throws here, so a bad key fails startup loudly
+    // instead of on the first request.
+    this.auth =
+      deps.ownerPublicKey !== undefined
+        ? createAuthVerifier(deps.ownerPublicKey)
+        : undefined;
     this.serving = deps.serving;
     this.admission = deps.admission;
     this.onShutdown = deps.onShutdown;
     this.requestTimeoutMs = deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+
+  /** Whether signed-request auth is enabled on this server. */
+  isAuthEnabled(): boolean {
+    return this.auth !== undefined;
+  }
+
+  /** The address this server is actually listening on (null before start). */
+  getListenAddress(): { host: string; port: number } | null {
+    if (this.server === null) return null;
+    const addr = this.server.address();
+    if (typeof addr !== "object" || addr === null) return null;
+    return { host: addr.address, port: addr.port };
   }
 
   /** Start listening; resolves with the actual port (ephemeral if 0). */
@@ -271,7 +322,7 @@ export class SoftwellServer {
         });
       });
       server.once("error", reject);
-      server.listen(this.port, () => {
+      server.listen(this.port, this.host, () => {
         this.server = server;
         const addr = server.address();
         const actualPort =
@@ -363,6 +414,31 @@ export class SoftwellServer {
     });
   }
 
+  /**
+   * Verify the signed envelope for one request. The envelope's claims
+   * must match this request (method, path, body hash); the verifier
+   * then checks signature, timestamp, nonce, and sequence (§4.2).
+   */
+  private verifyRequest(
+    method: string,
+    pathname: string,
+    bodyText: string,
+    req: http.IncomingMessage,
+  ): { ok: true } | { ok: false; reason: string } {
+    const auth = this.auth;
+    if (auth === undefined) return { ok: true };
+    const header = req.headers[AUTH_HEADER];
+    const raw = Array.isArray(header) ? header[0] : header;
+    const envelope = parseEnvelopeHeader(raw);
+    if (envelope === null) {
+      return {
+        ok: false,
+        reason: "missing or malformed X-Softwell-Auth envelope",
+      };
+    }
+    return auth.verify(envelope, method, pathname, sha256Hex(bodyText));
+  }
+
   private async handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -370,6 +446,29 @@ export class SoftwellServer {
     const url = new URL(req.url ?? "/", "http://localhost");
     const pathname = url.pathname;
     const method = req.method ?? "GET";
+
+    // Auth gate (Step 1, §4.2): when an owner public key is configured,
+    // every /v1/* request must carry a valid signed envelope. /healthz,
+    // /readyz, and the dashboard are exempt (liveness + local UI).
+    // For POST routes the body is read here (once) so the envelope's
+    // bodyHash binds the exact bytes sent; handlers that read a body
+    // take the pre-read text instead of reading the stream again.
+    let bodyText: string | undefined;
+    if (pathname.startsWith("/v1/") && this.auth !== undefined) {
+      if (method === "POST") {
+        try {
+          bodyText = await readBody(req);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : "bad request");
+          return;
+        }
+      }
+      const result = this.verifyRequest(method, pathname, bodyText ?? "", req);
+      if (!result.ok) {
+        sendErrorTyped(res, 401, result.reason, "authentication_error");
+        return;
+      }
+    }
 
     if (method === "GET" && pathname === "/v1/models") {
       sendJson(res, 200, formatModelsList(this.listModels()));
@@ -388,7 +487,7 @@ export class SoftwellServer {
     }
 
     if (method === "POST" && pathname === "/v1/models/load") {
-      await this.handleModelLoad(req, res);
+      await this.handleModelLoad(req, res, bodyText);
       return;
     }
 
@@ -412,12 +511,12 @@ export class SoftwellServer {
     }
 
     if (method === "POST" && pathname === "/v1/chat/completions") {
-      await this.handleChatCompletions(req, res);
+      await this.handleChatCompletions(req, res, bodyText);
       return;
     }
 
     if (method === "POST" && pathname === "/v1/completions") {
-      await this.handleCompletions(req, res);
+      await this.handleCompletions(req, res, bodyText);
       return;
     }
 
@@ -540,6 +639,9 @@ export class SoftwellServer {
   private async handleModelLoad(
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    // Pre-read body text (the auth gate already read the stream when
+    // auth is on); when absent the body is read here as before.
+    bodyText?: string,
   ): Promise<void> {
     const serving = this.serving;
     if (serving === undefined) {
@@ -551,11 +653,15 @@ export class SoftwellServer {
       return;
     }
     let raw: string;
-    try {
-      raw = await readBody(req);
-    } catch (err) {
-      sendError(res, 400, err instanceof Error ? err.message : "bad request");
-      return;
+    if (bodyText !== undefined) {
+      raw = bodyText;
+    } else {
+      try {
+        raw = await readBody(req);
+      } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : "bad request");
+        return;
+      }
     }
     let body: unknown;
     try {
@@ -676,13 +782,20 @@ export class SoftwellServer {
     res: http.ServerResponse,
     isValid: (body: unknown) => boolean,
     invalidMessage: string,
+    // Pre-read body text (the auth gate already read the stream when
+    // auth is on); when absent the body is read here as before.
+    bodyText?: string,
   ): Promise<{ body: unknown; ctx: ServingContextLike } | null> {
     let raw: string;
-    try {
-      raw = await readBody(req);
-    } catch (err) {
-      sendError(res, 400, err instanceof Error ? err.message : "bad request");
-      return null;
+    if (bodyText !== undefined) {
+      raw = bodyText;
+    } else {
+      try {
+        raw = await readBody(req);
+      } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : "bad request");
+        return null;
+      }
     }
     let body: unknown;
     try {
@@ -721,6 +834,7 @@ export class SoftwellServer {
   private async handleChatCompletions(
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    bodyText?: string,
   ): Promise<void> {
     const startedAt = Date.now();
     const parsed = await this.readGenerationRequest(
@@ -728,6 +842,7 @@ export class SoftwellServer {
       res,
       isValidChatRequest,
       "request must include a non-empty messages array",
+      bodyText,
     );
     if (parsed === null) return;
     const body = parsed.body as ChatCompletionRequest;
@@ -754,6 +869,7 @@ export class SoftwellServer {
   private async handleCompletions(
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    bodyText?: string,
   ): Promise<void> {
     const startedAt = Date.now();
     const parsed = await this.readGenerationRequest(
@@ -761,6 +877,7 @@ export class SoftwellServer {
       res,
       isValidCompletionRequest,
       "request must include a prompt string or a non-empty array of prompt strings",
+      bodyText,
     );
     if (parsed === null) return;
     const body = parsed.body as CompletionRequest;
