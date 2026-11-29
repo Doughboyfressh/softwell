@@ -1415,6 +1415,18 @@ export interface AdmissionControl {
 export interface VirtualServerOptions {
   /** HTTP port for the serving API (0 = ephemeral). */
   port?: number;
+  /**
+   * Host the serving API binds to. Default "127.0.0.1" (loopback) —
+   * external binds are opt-in (docs/HOSTLESS-ENDPOINT.md §7 step 1).
+   */
+  host?: string;
+  /**
+   * Owner Ed25519 public key (base64 of the raw 32-byte key) enabling
+   * signed-request auth on the API (src/api/auth.ts, §4.2). Absent =
+   * auth off, every route behaves as before. Later steps make auth
+   * mandatory.
+   */
+  ownerPublicKey?: string;
   /** Max waiting + running requests before new ones are rejected (429).
    *  Default 32. */
   maxQueue?: number;
