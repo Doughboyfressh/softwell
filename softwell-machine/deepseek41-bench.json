@@ -1,0 +1,60 @@
+{
+  "model": "deepseek41-demo",
+  "conditions": {
+    "prompt": "Hello",
+    "promptTokens": 6,
+    "maxTokens": 8,
+    "rounds": 15,
+    "e2eReps": 3,
+    "path": "FP32 reference, batch 1, single run on a shared host — smoke signal, not a benchmark",
+    "host": "this VM (shared with other agents; load varies)"
+  },
+  "microbenchMsMedian": {
+    "encoder layer row (layer 0, sliding only)": 0.46638999999998987,
+    "encoder layer row (layer 1, Full CSA2 + Engram)": 0.5854089999999701,
+    "decoder layer row (layer 2, Reindex CSA2)": 0.5019539999999552,
+    "decoder layer row (layer 3, Reuse CSA2)": 0.466070000000002,
+    "CSA2 attention only (Full, layer 1)": 0.16449699999998302,
+    "CSA2 attention only (Reindex, layer 2)": 0.15498300000001564,
+    "CSA2 attention only (Reuse, layer 3)": 0.13259900000002744,
+    "compressor (2-token chunk, ratio 2)": 0.12657000000001517,
+    "mHC mixes (one row)": 0.03741600000000744,
+    "Engram lookup (hash + table)": 0.0796600000000467,
+    "MoE routing + one expert": 0.07470200000000204
+  },
+  "e2e": {
+    "prefillMsMedian": 6.508605999999986,
+    "decode8MsMedian": 10.507252999999992,
+    "tokensPerSecond": 761.3788304136207,
+    "tokens": [
+      15,
+      956,
+      747,
+      280,
+      150,
+      465,
+      644,
+      280
+    ]
+  },
+  "dspark": {
+    "generate8Ms": 25.116314999999986,
+    "drafted": 8,
+    "accepted": 0,
+    "tokens": [
+      15,
+      956,
+      747,
+      280,
+      150,
+      465,
+      644,
+      280
+    ]
+  },
+  "accounting": {
+    "prefillParamsPerToken": 628436,
+    "decodeParamsPerToken": 813956,
+    "totalParams": 3593290
+  }
+}

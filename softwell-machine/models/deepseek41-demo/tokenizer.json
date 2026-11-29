@@ -1,0 +1,11 @@
+{
+  "vocab_size": 1024,
+  "bos_token_id": 1021,
+  "eos_token_id": 1022,
+  "model": {
+    "type": "byte-level"
+  },
+  "pad_token_id": 1023,
+  "add_bos_token": true,
+  "add_eos_token": false
+}
