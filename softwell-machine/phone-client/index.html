@@ -177,6 +177,8 @@ function canonicalRecordString(f) {
     endpoints: { srflx: f.endpoints.srflx, relay: f.endpoints.relay, host: f.endpoints.host },
     caps: { model: f.caps.model, hotResident: f.caps.hotResident, vramGiB: f.caps.vramGiB, load: f.caps.load, maxSessions: f.caps.maxSessions },
     relay: { offered: f.relay.offered, maxAllocations: f.relay.maxAllocations, inUse: f.relay.inUse },
+    announcedAt: f.announcedAt,
+    nonce: f.nonce,
   });
 }
 function allowlistString(pubkey) { return `softwell-allowlist:v1:${pubkey}`; }
@@ -285,7 +287,7 @@ async function importVerifyKey(base64) {
 }
 function validateDonorRecordFields(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const { donorId, pubkey, endpoints, caps, relay } = value;
+  const { donorId, pubkey, endpoints, caps, relay, announcedAt, nonce } = value;
   if (typeof donorId !== "string" || donorId.length === 0) return null;
   if (typeof pubkey !== "string" || pubkey.length === 0) return null;
   let pubkeyBytes;
@@ -299,11 +301,21 @@ function validateDonorRecordFields(value) {
     typeof caps.load !== "number" || typeof caps.maxSessions !== "number") return null;
   if (typeof relay !== "object" || relay === null || typeof relay.offered !== "boolean" ||
     typeof relay.maxAllocations !== "number" || typeof relay.inUse !== "number") return null;
+  // Replay fix: the record must carry a fresh timestamp + nonce,
+  // or the signature cannot be verified under the new canonical
+  // string. Pre-fix records (no announcedAt/nonce) are dropped
+  // here — they expire within 120 s and re-announce anyway.
+  if (typeof announcedAt !== "number" || !Number.isInteger(announcedAt) || announcedAt < 0) return null;
+  if (typeof nonce !== "string" || nonce.length === 0) return null;
+  let nonceBytes;
+  try { nonceBytes = b64decode(nonce); } catch { return null; }
+  if (nonceBytes.length !== 16) return null;
   return {
     donorId, pubkey,
     endpoints: { srflx: endpoints.srflx, relay: endpoints.relay, host: endpoints.host },
     caps: { model: caps.model, hotResident: caps.hotResident, vramGiB: caps.vramGiB, load: caps.load, maxSessions: caps.maxSessions },
     relay: { offered: relay.offered, maxAllocations: relay.maxAllocations, inUse: relay.inUse },
+    announcedAt, nonce,
   };
 }
 async function verifyDonorRecord(record) {
@@ -695,13 +707,16 @@ async function runSelfTest() {
     endpoints: { srflx: ["1.2.3.4:5000"], relay: [], host: ["192.168.1.2:5000"] },
     caps: { model: "demo-100m", hotResident: true, vramGiB: 64, load: 0.25, maxSessions: 4 },
     relay: { offered: false, maxAllocations: 0, inUse: 0 },
+    announcedAt: 1793000000000,
+    nonce: "AAAAAAAAAAAAAAAAAAAAAA==",
   };
   check("canonicalRecordString pinned",
     canonicalRecordString(recordFields) ===
     '{"donorId":"donor-AAAAAAAAAAAA","pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",' +
     '"endpoints":{"srflx":["1.2.3.4:5000"],"relay":[],"host":["192.168.1.2:5000"]},' +
     '"caps":{"model":"demo-100m","hotResident":true,"vramGiB":64,"load":0.25,"maxSessions":4},' +
-    '"relay":{"offered":false,"maxAllocations":0,"inUse":0}}');
+    '"relay":{"offered":false,"maxAllocations":0,"inUse":0},' +
+    '"announcedAt":1793000000000,"nonce":"AAAAAAAAAAAAAAAAAAAAAA=="}');
   check("donorIdFor pinned", donorIdFor("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") === "donor-AAAAAAAAAAAA");
   // Canonical signal string (same fixture as rendezvous/test/signal.test.ts).
   const signalFields = {
