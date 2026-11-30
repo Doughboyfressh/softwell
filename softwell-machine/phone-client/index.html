@@ -215,7 +215,8 @@ async function generateOwnerKey() {
   ownerKey = { publicKey: pair.publicKey, privateKey: pair.privateKey, publicKeyBase64: b64encode(new Uint8Array(raw)) };
   sessionSeq = 0;
   setKeyStatus("key generated in this page (in memory only — not saved anywhere)");
-  $("owner-jwk").value = "";
+  $("owner-jwk").value = await exportPrivateJwk();
+  log("private key shown below — copy it into your password manager NOW, then tap Save in this browser");
   refreshKeyUI();
   log(`owner key generated; public key ${ownerKey.publicKeyBase64}`);
   return ownerKey;
